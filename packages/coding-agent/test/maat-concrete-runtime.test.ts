@@ -1,9 +1,9 @@
 import { createServer } from "node:http";
 import { describe, expect, it } from "vitest";
 import { createHttpOrchestratorGuard } from "../src/maat/guard-http.js";
-import { CodingAgent, K2Agent, MaatOrchestrator } from "../src/maat/orchestrator.js";
+import { CodingAgent, Ka2Agent, MaatOrchestrator } from "../src/maat/orchestrator.js";
 import { PrimeAgentSessionRunner } from "../src/maat/prime-agent.js";
-import { type EvidenceCandidate, K2Researcher, type ResearchSource } from "../src/maat/researcher.js";
+import { type EvidenceCandidate, Ka2Researcher, type ResearchSource } from "../src/maat/researcher.js";
 
 class FakePrimeSession {
 	readonly prompts: string[] = [];
@@ -85,7 +85,7 @@ async function startGuard(decision: "allow" | "deny"): Promise<{
 }
 
 describe("Concrete Prime Agent and live Tehuti Guard integration", () => {
-	it("runs Orchestrator -> K2 -> Prime Agent session under an HTTP Guard", async () => {
+	it("runs Orchestrator -> Ka2 -> Prime Agent session under an HTTP Guard", async () => {
 		const guardServer = await startGuard("allow");
 		try {
 			const session = new FakePrimeSession();
@@ -98,8 +98,8 @@ describe("Concrete Prime Agent and live Tehuti Guard integration", () => {
 				}),
 			});
 			orchestrator.registerAgent(
-				new K2Agent(
-					new K2Researcher(researchSource(), {
+				new Ka2Agent(
+					new Ka2Researcher(researchSource(), {
 						guard: { authorize: async () => ({ allowed: true, reason: "research allowed" }) },
 					}),
 				),
@@ -109,7 +109,7 @@ describe("Concrete Prime Agent and live Tehuti Guard integration", () => {
 			const result = await orchestrator.submit({
 				request: "Research and implement the documented change",
 				kind: "research-and-development",
-				methods: ["mixed-methods"],
+				methods: ["case-study"],
 			});
 
 			expect(result.task.status).toBe("completed");

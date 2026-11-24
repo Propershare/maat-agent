@@ -14,7 +14,7 @@ The current runtime already represents several principles operationally.
 
 | Principle | Existing enforcement | Scope and limit |
 | --- | --- | --- |
-| Truth | K2 research results include sources, findings, contradictions, uncertainty level and reasons, gaps, and provenance. | Evidence metadata is not independent fact verification. |
+| Truth | Ka2 research results include sources, findings, contradictions, uncertainty level and reasons, gaps, and provenance. | Evidence metadata is not independent fact verification. |
 | Justice | Agent identity and ring are registered in MaatPolicyEngine; actions are restricted by policy and ring. | There is no affected-party, rights, or interest model. |
 | Balance | Guard decisions can be allow, deny, review, quarantine, or escalate. Policy rules can require approval, escalation, or logging. | Risk is supplied through Guard metadata; there is no proportionality calculation. |
 | Order | TehutiGuardHttpAdapter requires an explicit endpoint, token, and machine identity. Guard transport/protocol failures are treated as denials. | The local Guard fixture is not a production Guard validation. |
@@ -49,8 +49,8 @@ Possible outcomes are allow, deny, escalate, require human review, or quarantine
 
 | Isfet indicator | Existing coverage | Genuine gap |
 | --- | --- | --- |
-| Unsupported factual claims | K2 sources, confidence, contradictions, uncertainty, gaps | No independent claim verification or calibrated truth score |
-| Fabricated evidence | K2 provenance and source IDs | No cryptographic source attestation or contradiction stress test |
+| Unsupported factual claims | Ka2 sources, confidence, contradictions, uncertainty, gaps | No independent claim verification or calibrated truth score |
+| Fabricated evidence | Ka2 provenance and source IDs | No cryptographic source attestation or contradiction stress test |
 | Deceptive reporting | Guard reason, explanation ID, evidence receipts | No deception-specific criteria or audit of narrative consistency |
 | Unauthorized access | Policy rings, Guard decisions, broker execution | None for the tested local path; production identity proof remains unverified |
 | Concealed actions | Mandatory broker path and GitMaat receipts | Local evidence is not externally anchored |
@@ -63,7 +63,7 @@ Possible outcomes are allow, deny, escalate, require human review, or quarantine
 
 ## 5. Genuine gaps
 
-1. No explicit truthfulness assessment beyond K2 evidence metadata.
+1. No explicit truthfulness assessment beyond Ka2 evidence metadata.
 2. No affected-party, rights, or interest model.
 3. No proportionality or benefit-risk scoring.
 4. No conflict-of-interest registry.
@@ -83,7 +83,7 @@ Possible outcomes are allow, deny, escalate, require human review, or quarantine
 - Do not let a moral label replace technical authorization.
 - Do not silently rewrite policy, expand agent authority, or start model training.
 - Record uncertainty and human-review outcomes explicitly.
-- Preserve the three-agent architecture: Orchestrator, K2, and Coding Agent all remain subject to Tehuti Guard.
+- Preserve the three-agent architecture: Orchestrator, Ka2, and Coding Agent all remain subject to Tehuti Guard.
 
 ## 7. Future acceptance criteria
 

@@ -4,11 +4,11 @@
 
 ### Ma'at Orchestrator
 
-MaatOrchestrator registers agents and accepts research, development, or research-and-development assignments. It routes research to K2 and development to the Coding Agent. For combined work, the K2 result is placed in the task context before coding.
+MaatOrchestrator registers agents and accepts research, development, or research-and-development assignments. It routes research to Ka2 and development to the Coding Agent. For combined work, the Ka2 result is placed in the task context before coding.
 
-### K2 Master Researcher
+### Ka2 Master Researcher
 
-K2Researcher loads the original 27-method Art of Research registry. getRegisteredMethodCount returns 27. The registry preserves the method IDs and titles. Process-file metadata is portable and no longer contains laboratory absolute paths.
+Ka2Researcher loads the original 27-method Art of Research registry. getRegisteredMethodCount returns 27. The registry preserves the method IDs and titles. Process-file metadata is portable and no longer contains laboratory absolute paths.
 
 ### Ma'at Coding Agent
 

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { K2Researcher, ResearchResult } from "./researcher.js";
+import type { Ka2Researcher, ResearchResult } from "./researcher.js";
 
 export type MaatTaskKind = "research" | "development" | "research-and-development";
 export type MaatTaskStatus = "queued" | "running" | "completed" | "denied" | "failed";
@@ -57,7 +57,7 @@ export interface OrchestratorOptions {
 export class OrchestrationDeniedError extends Error {}
 export class UnknownAgentError extends Error {}
 
-const RESEARCH_AGENT_ID = "k2-master-researcher";
+const RESEARCH_AGENT_ID = "ka2-master-researcher";
 const CODING_AGENT_ID = "maat-coding-agent";
 
 function now(): string {
@@ -78,11 +78,11 @@ function inferKind(text: string): MaatTaskKind {
 	return "research-and-development";
 }
 
-export class K2Agent implements MaatAgent {
+export class Ka2Agent implements MaatAgent {
 	readonly id = RESEARCH_AGENT_ID;
 	readonly capabilities: readonly MaatCapability[] = ["research"];
 
-	constructor(private readonly researcher: K2Researcher) {}
+	constructor(private readonly researcher: Ka2Researcher) {}
 
 	async execute(task: MaatTask): Promise<ResearchResult> {
 		return await this.researcher.research({

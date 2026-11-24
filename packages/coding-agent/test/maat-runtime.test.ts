@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { AdaptiveIntelligence } from "../src/maat/adaptive-intelligence.js";
-import { CodingAgent, K2Agent, MaatOrchestrator, type OrchestratorGuard } from "../src/maat/orchestrator.js";
+import { CodingAgent, Ka2Agent, MaatOrchestrator, type OrchestratorGuard } from "../src/maat/orchestrator.js";
 import { ART_OF_RESEARCH_METHODS } from "../src/maat/research-methods.js";
-import { type EvidenceCandidate, K2Researcher, type ResearchSource } from "../src/maat/researcher.js";
+import { type EvidenceCandidate, Ka2Researcher, type ResearchSource } from "../src/maat/researcher.js";
 import { MaatRuntime } from "../src/maat/runtime.js";
 
 const allowGuard: OrchestratorGuard = {
@@ -39,8 +39,8 @@ function fixtureSource(): ResearchSource {
 	};
 }
 
-function researcher(): K2Researcher {
-	return new K2Researcher(fixtureSource(), {
+function researcher(): Ka2Researcher {
+	return new Ka2Researcher(fixtureSource(), {
 		guard: {
 			authorize: async () => ({ allowed: true, reason: "research allowed" }),
 		},
@@ -53,12 +53,12 @@ describe("Ma'at three-agent runtime", () => {
 		expect(new Set(ART_OF_RESEARCH_METHODS.map((method) => method.id)).size).toBe(27);
 	});
 
-	it("runs K2 structured research with provenance and uncertainty", async () => {
+	it("runs Ka2 structured research with provenance and uncertainty", async () => {
 		const result = await researcher().research({
 			question: "Compare the documented transition across two sources",
-			methods: ["mixed-methods"],
+			methods: ["case-study"],
 		});
-		expect(result.methodsUsed).toEqual(["mixed-methods"]);
+		expect(result.methodsUsed).toEqual(["case-study"]);
 		expect(result.findings).toHaveLength(2);
 		expect(result.sources).toEqual(["fixture-document-a", "fixture-document-b"]);
 		expect(result.uncertainty.level).toBe("low");
@@ -71,10 +71,16 @@ describe("Ma'at three-agent runtime", () => {
 		);
 	});
 
+	it("rejects an unverified capability", async () => {
+		await expect(researcher().research({ question: "test", methods: ["mixed-methods"] })).rejects.toThrow(
+			"methodology document unavailable",
+		);
+	});
+
 	it("delegates research and development through the Orchestrator", async () => {
 		const codingCalls: Array<{ request: string; context: Record<string, unknown> }> = [];
 		const orchestrator = new MaatOrchestrator({ guard: allowGuard });
-		orchestrator.registerAgent(new K2Agent(researcher()));
+		orchestrator.registerAgent(new Ka2Agent(researcher()));
 		orchestrator.registerAgent(
 			new CodingAgent({
 				async run(input) {
@@ -131,7 +137,7 @@ describe("Ma'at three-agent runtime", () => {
 		for (let index = 0; index < 10; index++) {
 			adaptive.record({
 				taskId: "task-" + index,
-				agentId: "k2-master-researcher",
+				agentId: "ka2-master-researcher",
 				kind: "research",
 				success: false,
 				durationMs: 1000,
@@ -141,7 +147,7 @@ describe("Ma'at three-agent runtime", () => {
 		}
 		const recommendation = adaptive.recommendSpecialization({ minSamples: 10 });
 		expect(recommendation).toMatchObject({
-			agentId: "k2-master-researcher",
+			agentId: "ka2-master-researcher",
 			sampleSize: 10,
 			requiresApproval: true,
 			trainingStarted: false,
@@ -151,7 +157,7 @@ describe("Ma'at three-agent runtime", () => {
 
 	it("records a successful cooperative run in the shared runtime", async () => {
 		const orchestrator = new MaatOrchestrator({ guard: allowGuard });
-		orchestrator.registerAgent(new K2Agent(researcher()));
+		orchestrator.registerAgent(new Ka2Agent(researcher()));
 		orchestrator.registerAgent(
 			new CodingAgent({
 				async run() {

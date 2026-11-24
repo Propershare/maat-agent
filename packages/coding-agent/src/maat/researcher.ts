@@ -3,6 +3,7 @@ import {
 	getResearchMethod,
 	isResearchMethodId,
 	type ResearchMethodId,
+	UnavailableMethodError,
 } from "./research-methods.js";
 
 export interface EvidenceCandidate {
@@ -91,6 +92,10 @@ function selectMethods(question: string, requested?: readonly string[]): Researc
 		if (!isResearchMethodId(candidate)) {
 			throw new ResearchMethodError("unknown Art of Research method: " + candidate);
 		}
+		const method = getResearchMethod(candidate);
+		if (method?.status !== "verified") {
+			throw new UnavailableMethodError("methodology document unavailable: " + candidate);
+		}
 		if (!selected.includes(candidate)) selected.push(candidate);
 	}
 	if (selected.length === 0) selected.push("ka-process");
@@ -150,7 +155,7 @@ function findContradictions(findings: readonly ResearchFinding[]): ResearchContr
 	return contradictions;
 }
 
-export class K2Researcher {
+export class Ka2Researcher {
 	constructor(
 		private readonly source: ResearchSource,
 		private readonly options: {
@@ -164,7 +169,7 @@ export class K2Researcher {
 		const question = assignment.question?.trim();
 		if (!question) throw new Error("research question is required");
 		const methodsUsed = selectMethods(question, assignment.methods);
-		const actorId = this.options.actorId ?? "k2-master-researcher";
+		const actorId = this.options.actorId ?? "ka2-master-researcher";
 
 		if (this.options.guard) {
 			const decision = await this.options.guard.authorize({

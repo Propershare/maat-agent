@@ -9,7 +9,7 @@ The installed CLI help reports this surface.
 ## Orchestrator
 
     const orchestrator = new MaatOrchestrator({ guard });
-    orchestrator.registerAgent(new K2Agent(researcher));
+    orchestrator.registerAgent(new Ka2Agent(researcher));
     orchestrator.registerAgent(new CodingAgent(runner));
     const result = await orchestrator.submit({
       request: 'Research and implement the change',
@@ -17,9 +17,9 @@ The installed CLI help reports this surface.
       methods: ['case-study'],
     });
 
-## K2
+## Ka2
 
-    const researcher = new K2Researcher(source, { guard });
+    const researcher = new Ka2Researcher(source, { guard });
     const research = await researcher.research({
       question: 'Research question',
       methods: ['ka2'],
@@ -49,4 +49,4 @@ The installed CLI help reports this surface.
 
 ## Verified sequence
 
-The installed tests verify Orchestrator to K2 delegation, research context transfer, real AgentSession execution, Guard allow and deny, signed binding validation, replay rejection, broker and Guard fail-closed behavior, and GitMaat evidence verification.
+The installed tests verify Orchestrator to Ka2 delegation, research context transfer, real AgentSession execution, Guard allow and deny, signed binding validation, replay rejection, broker and Guard fail-closed behavior, and GitMaat evidence verification.

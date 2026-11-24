@@ -6,8 +6,8 @@ Ma'at is configured by constructing explicit objects. The Ma'at modules do not l
 
 ## Entry points
 
-- dist/maat/orchestrator.js - MaatOrchestrator, K2Agent, CodingAgent
-- dist/maat/researcher.js - K2Researcher, getRegisteredMethodCount
+- dist/maat/orchestrator.js - MaatOrchestrator, Ka2Agent, CodingAgent
+- dist/maat/researcher.js - Ka2Researcher, getRegisteredMethodCount
 - dist/maat/runtime.js - MaatRuntime
 - dist/maat/adaptive-intelligence.js - AdaptiveIntelligence
 - dist/maat/prime-agent.js - PrimeAgentSessionRunner

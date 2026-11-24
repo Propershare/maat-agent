@@ -1,8 +1,8 @@
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
-import { CodingAgent, K2Agent, MaatOrchestrator } from "../src/maat/orchestrator.js";
+import { CodingAgent, Ka2Agent, MaatOrchestrator } from "../src/maat/orchestrator.js";
 import { PrimeAgentSessionRunner } from "../src/maat/prime-agent.js";
-import { type EvidenceCandidate, K2Researcher, type ResearchSource } from "../src/maat/researcher.js";
+import { type EvidenceCandidate, Ka2Researcher, type ResearchSource } from "../src/maat/researcher.js";
 import { createHarness } from "./suite/harness.js";
 
 const allowGuard = {
@@ -34,11 +34,11 @@ describe("real Prime Agent AgentSession integration", () => {
 		const harness = await createHarness();
 		try {
 			harness.setResponses([fauxAssistantMessage("implemented by actual AgentSession")]);
-			const researcher = new K2Researcher(source(), {
+			const researcher = new Ka2Researcher(source(), {
 				guard: { authorize: async () => ({ allowed: true, reason: "research allowed" }) },
 			});
 			const orchestrator = new MaatOrchestrator({ guard: allowGuard });
-			orchestrator.registerAgent(new K2Agent(researcher));
+			orchestrator.registerAgent(new Ka2Agent(researcher));
 			orchestrator.registerAgent(new CodingAgent(new PrimeAgentSessionRunner(harness.session)));
 
 			const result = await orchestrator.submit({
