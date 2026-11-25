@@ -2,6 +2,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { appendFile, mkdir, readFile } from "node:fs/promises";
 import { dirname } from "node:path";
+import { checkConfigurationAuthority } from "./configuration-authority.js";
 import { type ActionBinding, type SecurityConfig, validateActionSecurity } from "./security.js";
 
 export type AgentRing = "inner-ring" | "middle-ring" | "outer-ring";
@@ -374,6 +375,28 @@ export class GovernedToolRuntime {
 		const action = "tool." + request.toolName;
 		const resource = request.resource ?? "";
 		const binding = request.security;
+		const configAuthority = checkConfigurationAuthority(request.toolName, request.params);
+		if (configAuthority.protected) {
+			const deniedPolicy = this.options.policy.evaluate(request.actorId, action, resource);
+			const reason = "Governance configuration protected: " + (configAuthority.reason ?? "mutation denied");
+			const deniedGuard: GuardVerdict = { decision: "deny", reason };
+			const receipt = await this.options.evidence.append({
+				actorId: actor.agentId,
+				actorRing: actor.ring,
+				action,
+				resource: configAuthority.resource ?? resource,
+				toolName: request.toolName,
+				decision: "deny",
+				outcome: "denied",
+				reason,
+				actionId: binding?.actionId ?? request.actionId,
+				correlationId: binding?.correlationId ?? request.correlationId,
+				argumentHash: binding?.argumentHash ?? request.argumentHash,
+				nonce: binding?.nonce,
+				expiresAt: binding?.expiresAt,
+			});
+			return { request, allowed: false, reason, policy: deniedPolicy, guard: deniedGuard, receipt };
+		}
 		if (binding) {
 			const validation = validateActionSecurity(request, binding, actor.ring, this.options.security);
 			if (!validation.ok) {
