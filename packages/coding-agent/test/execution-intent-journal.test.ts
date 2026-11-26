@@ -45,21 +45,23 @@ function intent(intentId: string, overrides: Partial<ExecutionIntent> = {}): Exe
 
 class FaultyIO implements JournalIO {
 	private syncCalls = 0;
+	private directoryCalls = 0;
 
 	constructor(
 		private readonly base: JournalIO,
-		private readonly mode: "sync" | "directory" | "write" | "open" | "partial" | "read",
+		private readonly mode: "sync" | "directory" | "write" | "open" | "partial" | "read" | "uncertain",
 	) {}
 
 	async mkdir(path: string): Promise<void> {
 		await this.base.mkdir(path);
 	}
 
-	async open(path: string, flags: "a" | "r") {
+	async open(path: string, flags: "a" | "r" | "wx") {
 		if (this.mode === "open") {
 			throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
 		}
 		const handle = await this.base.open(path, flags);
+		if (path.endsWith(".lock")) return handle;
 		return {
 			write: async (data: Uint8Array) => {
 				if (this.mode === "write") {
@@ -72,7 +74,7 @@ class FaultyIO implements JournalIO {
 				return await handle.write(data);
 			},
 			sync: async () => {
-				if (this.mode === "sync" && this.syncCalls++ === 0) {
+				if ((this.mode === "sync" || this.mode === "uncertain") && this.syncCalls++ === 0) {
 					throw new Error("simulated fsync failure");
 				}
 				await handle.sync();
@@ -93,11 +95,18 @@ class FaultyIO implements JournalIO {
 	}
 
 	async truncate(path: string, length: number): Promise<void> {
+		if (this.mode === "uncertain") throw new Error("simulated rollback failure");
 		await this.base.truncate(path, length);
 	}
 
+	async unlink(path: string): Promise<void> {
+		await this.base.unlink(path);
+	}
+
 	async syncDirectory(path: string): Promise<void> {
-		if (this.mode === "directory") throw new Error("simulated directory sync failure");
+		if (this.mode === "directory" && this.directoryCalls++ > 0) {
+			throw new Error("simulated data-directory sync failure");
+		}
 		await this.base.syncDirectory(path);
 	}
 }
