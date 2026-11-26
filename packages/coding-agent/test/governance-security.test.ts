@@ -2,6 +2,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { SideEffectBroker } from "../src/governance/broker.js";
 import {
 	GitMaatEvidenceLog,
 	GovernedToolRuntime,
@@ -41,12 +42,18 @@ function setup() {
 		maxTtlMs: 120_000,
 		replayStore: new InMemoryReplayStore(),
 	};
+	const broker = new SideEffectBroker({
+		identitySecret: SECRET,
+		maxTtlMs: 120_000,
+		replayStore: new InMemoryReplayStore(),
+	});
 	const runtime = new GovernedToolRuntime({
 		policy,
 		guard: new PolicyGuard(policy),
 		evidence,
 		tools: new Map([["fixture_write", tool]]),
 		security,
+		broker,
 	});
 	return { root, runtime, evidence, tool };
 }
@@ -181,11 +188,17 @@ describe("governance security hardening", () => {
 		const policy = new MaatPolicyEngine([MAAT_DEFAULT_POLICY]);
 		policy.registerAgent("outer-agent", "outer-ring");
 		const evidence = new GitMaatEvidenceLog(join(root, "no-security.jsonl"));
+		const noSecurityBroker = new SideEffectBroker({
+			identitySecret: SECRET,
+			maxTtlMs: 120_000,
+			replayStore: new InMemoryReplayStore(),
+		});
 		const noSecurity = new GovernedToolRuntime({
 			policy,
 			guard: new PolicyGuard(policy),
 			evidence,
 			tools: new Map([["fixture_write", tool]]),
+			broker: noSecurityBroker,
 		});
 		const params = { path: join(root, "no-security.txt") };
 		const result = await noSecurity.execute({

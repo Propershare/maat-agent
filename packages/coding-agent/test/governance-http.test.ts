@@ -14,6 +14,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { SideEffectBroker } from "../src/governance/broker.js";
 import {
 	createGovernanceHooks,
 	GitMaatEvidenceLog,
@@ -22,6 +23,7 @@ import {
 	MaatPolicyEngine,
 	type TehutiGuard,
 } from "../src/governance/index.js";
+import { computeActionHash, InMemoryReplayStore } from "../src/governance/security.js";
 import { TehutiGuardHttpAdapter } from "../src/governance/tehuti-guard-http.js";
 
 const servers: Server[] = [];
@@ -81,11 +83,19 @@ function setup(guard: TehutiGuard) {
 		writeFileSync((params as { path: string }).path, "executed");
 		return { ok: true };
 	});
+	const security = { identitySecret: "test-secret", maxTtlMs: 120_000, replayStore: new InMemoryReplayStore() };
+	const broker = new SideEffectBroker({
+		identitySecret: "test-secret",
+		maxTtlMs: 120_000,
+		replayStore: new InMemoryReplayStore(),
+	});
 	const runtime = new GovernedToolRuntime({
 		policy,
 		guard,
 		evidence,
 		tools: new Map([["fixture_write", tool]]),
+		security,
+		broker,
 	});
 	return { root, evidence, tool, runtime };
 }
@@ -109,13 +119,14 @@ describe("Tehuti Guard HTTP adapter", () => {
 		const adapter = new TehutiGuardHttpAdapter(config);
 		const { root, evidence, tool, runtime } = setup(adapter);
 		const target = join(root, "allowed.txt");
+		const expectedHash = computeActionHash("fixture_write", "", { path: target });
 		const result = await runtime.execute({
 			actorId: "outer-agent",
 			toolName: "fixture_write",
 			params: { path: target },
 			actionId: "action-1",
 			correlationId: "corr-1",
-			argumentHash: "sha256:args",
+			argumentHash: expectedHash,
 			policyVersion: "1",
 		});
 
@@ -123,7 +134,7 @@ describe("Tehuti Guard HTTP adapter", () => {
 		expect(result.receipt).toMatchObject({
 			actionId: "action-1",
 			correlationId: "corr-1",
-			argumentHash: "sha256:args",
+			argumentHash: expectedHash,
 			policyVersion: "1",
 			guardExplanationId: "sha256:allow",
 		});

@@ -13,6 +13,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { SideEffectBroker } from "../src/governance/broker.js";
 import {
 	createGovernanceHooks,
 	GitMaatEvidenceLog,
@@ -22,6 +23,7 @@ import {
 	PolicyGuard,
 	type TehutiGuard,
 } from "../src/governance/index.js";
+import { InMemoryReplayStore } from "../src/governance/security.js";
 
 class MockAssistantStream extends EventStream<AssistantMessageEvent, AssistantMessage> {
 	constructor() {
@@ -106,11 +108,19 @@ function setup(guard?: TehutiGuard) {
 		writeFileSync(path, "allowed");
 		return { path };
 	});
+	const security = { identitySecret: "test-secret", maxTtlMs: 120_000, replayStore: new InMemoryReplayStore() };
+	const broker = new SideEffectBroker({
+		identitySecret: "test-secret",
+		maxTtlMs: 120_000,
+		replayStore: new InMemoryReplayStore(),
+	});
 	const runtime = new GovernedToolRuntime({
 		policy,
 		guard: guard ?? new PolicyGuard(policy),
 		evidence,
 		tools: new Map([["fixture_write", tool]]),
+		security,
+		broker,
 	});
 	return { root, policy, evidence, tool, runtime };
 }

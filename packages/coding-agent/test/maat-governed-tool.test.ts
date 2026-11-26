@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { SideEffectBroker } from "../src/governance/broker.js";
 import {
 	GitMaatEvidenceLog,
 	GovernedToolRuntime,
@@ -12,11 +13,14 @@ import {
 	PolicyGuard,
 	type TehutiGuard,
 } from "../src/governance/index.js";
+import { InMemoryReplayStore } from "../src/governance/security.js";
+import { type BrokerClient, GovernedActionService } from "../src/maat/governed-actions.js";
 import { createGovernedAgentTool } from "../src/maat/governed-tool.js";
 import { CodingAgent, MaatOrchestrator } from "../src/maat/orchestrator.js";
 import { PrimeAgentSessionRunner } from "../src/maat/prime-agent.js";
 import { createHarness } from "./suite/harness.js";
 
+const SECRET = "maat-governed-tool-secret";
 const roots: string[] = [];
 afterEach(() => {
 	for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
@@ -44,15 +48,28 @@ function setup(guard?: TehutiGuard) {
 		policy,
 		guard: guard ?? new PolicyGuard(policy),
 		evidence,
-		tools: new Map([["fixture_write", handler]]),
+		tools: new Map(),
+		security: { identitySecret: SECRET, maxTtlMs: 10_000, replayStore: new InMemoryReplayStore() },
 	});
-	return { root, target, handler, runtime, evidence };
+	const broker = new SideEffectBroker({
+		identitySecret: SECRET,
+		maxTtlMs: 10_000,
+		replayStore: new InMemoryReplayStore(),
+	});
+	const client: BrokerClient = {
+		async execute(request) {
+			return await broker.execute(request, async () => handler());
+		},
+	};
+	const service = new GovernedActionService(runtime, client, evidence);
+	return { root, target, handler, service, evidence };
 }
 
-function createTool(runtime: GovernedToolRuntime, actorId = "outer-agent") {
+function createTool(service: GovernedActionService, actorId = "outer-agent") {
 	return createGovernedAgentTool({
-		runtime,
+		service,
 		actorId,
+		secret: SECRET,
 		name: "fixture_write",
 		label: "Fixture write",
 		description: "Writes a test fixture",
@@ -61,9 +78,9 @@ function createTool(runtime: GovernedToolRuntime, actorId = "outer-agent") {
 }
 
 describe("governed AgentTool inside a real AgentSession", () => {
-	it("executes through GovernedToolRuntime and verifies GitMaat evidence", async () => {
-		const { target, handler, runtime, evidence } = setup();
-		const harness = await createHarness({ tools: [createTool(runtime)] });
+	it("executes through the mandatory broker and verifies GitMaat evidence", async () => {
+		const { target, handler, service, evidence } = setup();
+		const harness = await createHarness({ tools: [createTool(service)] });
 		try {
 			harness.setResponses([
 				fauxAssistantMessage(fauxToolCall("fixture_write", { path: target }), { stopReason: "toolUse" }),
@@ -75,16 +92,15 @@ describe("governed AgentTool inside a real AgentSession", () => {
 			expect(result.task.status).toBe("completed");
 			expect(handler).toHaveBeenCalledTimes(1);
 			expect(existsSync(target)).toBe(true);
-			const verification = await evidence.verify();
-			expect(verification.valid).toBe(true);
+			await expect(evidence.verify()).resolves.toMatchObject({ valid: true });
 		} finally {
 			harness.cleanup();
 		}
 	});
 
 	it("blocks a denied tool before its privileged handler", async () => {
-		const { target, handler, runtime } = setup();
-		const tool = createTool(runtime, "inner-agent");
+		const { target, handler, service } = setup();
+		const tool = createTool(service, "inner-agent");
 		await expect(tool.execute("direct-denied", { path: target })).rejects.toThrow();
 		expect(handler).not.toHaveBeenCalled();
 		expect(existsSync(target)).toBe(false);
@@ -96,8 +112,8 @@ describe("governed AgentTool inside a real AgentSession", () => {
 				throw new Error("guard offline");
 			},
 		};
-		const { target, handler, runtime } = setup(unavailableGuard);
-		const tool = createTool(runtime);
+		const { target, handler, service } = setup(unavailableGuard);
+		const tool = createTool(service);
 		await expect(tool.execute("direct-unavailable", { path: target })).rejects.toThrow();
 		expect(handler).not.toHaveBeenCalled();
 		expect(existsSync(target)).toBe(false);

@@ -1,39 +1,19 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
-import type { GovernedToolRuntime } from "../governance/index.js";
-
-export interface GovernedAgentToolOptions {
-	runtime: GovernedToolRuntime;
-	actorId: string;
-	name: string;
-	label: string;
-	description: string;
-	parameters: AgentTool["parameters"];
-}
+import { type BrokerAgentToolOptions, createBrokerAgentTool } from "./broker-tool.js";
 
 /**
- * Wraps a privileged AgentTool so every invocation goes through the existing
- * GovernedToolRuntime. There is deliberately no direct handler path here.
+ * Compatibility wrapper for the mandatory broker path.
+ *
+ * The previous GovernedToolRuntime wrapper could execute a registered handler
+ * after Guard authorization without broker acceptance. Stage 1 closes that
+ * path: this wrapper is now an alias for createBrokerAgentTool and requires a
+ * GovernedActionService with a broker client.
  */
+export type GovernedAgentToolOptions = BrokerAgentToolOptions;
+
 export function createGovernedAgentTool(options: GovernedAgentToolOptions): AgentTool {
-	const tool = {
-		name: options.name,
-		label: options.label,
-		description: options.description,
-		parameters: options.parameters,
-		async execute(_toolCallId: string, params: unknown) {
-			const result = await options.runtime.execute({
-				actorId: options.actorId,
-				toolName: options.name,
-				params,
-			});
-			if (!result.ok) {
-				throw new Error(result.reason);
-			}
-			return {
-				content: [{ type: "text" as const, text: JSON.stringify(result.result) }],
-				details: { receipt: result.receipt },
-			};
-		},
-	} satisfies AgentTool;
-	return tool;
+	if (!options.service) {
+		throw new Error("A GovernedActionService with a broker is required");
+	}
+	return createBrokerAgentTool(options);
 }

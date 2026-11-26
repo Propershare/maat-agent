@@ -2,8 +2,15 @@
 import { createHash, randomUUID } from "node:crypto";
 import { appendFile, mkdir, readFile } from "node:fs/promises";
 import { dirname } from "node:path";
+import type { BrokerRequest, BrokerResult } from "./broker.js";
 import { checkConfigurationAuthority } from "./configuration-authority.js";
-import { type ActionBinding, type SecurityConfig, validateActionSecurity } from "./security.js";
+import {
+	type ActionBinding,
+	computeActionHash,
+	type SecurityConfig,
+	signBinding,
+	validateActionSecurity,
+} from "./security.js";
 
 export type AgentRing = "inner-ring" | "middle-ring" | "outer-ring";
 
@@ -359,6 +366,10 @@ export interface AuthorizedAction {
 	receipt?: EvidenceReceipt;
 }
 
+export interface BrokerExecution {
+	execute(request: BrokerRequest, operation: () => Promise<unknown> | unknown): Promise<BrokerResult>;
+}
+
 export class GovernedToolRuntime {
 	constructor(
 		private readonly options: {
@@ -367,6 +378,7 @@ export class GovernedToolRuntime {
 			evidence: GitMaatEvidenceLog;
 			tools: Map<string, ToolHandler>;
 			security?: SecurityConfig;
+			broker?: BrokerExecution;
 		},
 	) {}
 
@@ -514,53 +526,108 @@ export class GovernedToolRuntime {
 		}
 		const handler = this.options.tools.get(request.toolName);
 		if (!handler) {
-			const receipt = await this.options.evidence.append({
-				actorId: request.actorId,
-				actorRing: this.options.policy.getIdentity(request.actorId).ring,
-				action: "tool." + request.toolName,
-				resource: request.resource ?? "",
-				toolName: request.toolName,
-				decision: "deny",
-				outcome: "denied",
-				reason: "No governed tool implementation registered",
-				actionId: request.actionId,
-				correlationId: request.correlationId,
-				policyVersion: request.policyVersion,
-				argumentHash: request.argumentHash,
-			});
-			return {
-				ok: false,
-				denied: true,
-				reason: "No governed tool implementation registered",
-				policy: authorized.policy,
-				guard: authorized.guard,
-				receipt,
-			};
+			return await this.deniedResult(authorized, request, "No governed tool implementation registered");
 		}
+		if (!this.options.broker || typeof this.options.broker.execute !== "function") {
+			return await this.deniedResult(authorized, request, "Security broker is required");
+		}
+		const security = this.options.security;
+		if (!security?.identitySecret) {
+			return await this.deniedResult(authorized, request, "identity binding secret is not configured");
+		}
+		const binding = request.security ?? this.createBinding(request);
+		if (!binding) {
+			return await this.deniedResult(authorized, request, "Security binding is required");
+		}
+		const boundRequest: GovernedToolRequest = {
+			...request,
+			security: binding,
+			actionId: binding.actionId,
+			correlationId: binding.correlationId,
+			argumentHash: binding.argumentHash,
+		};
+		const actor = this.options.policy.getIdentity(request.actorId);
+		const brokerRequest: BrokerRequest = {
+			actorId: request.actorId,
+			actorRing: actor.ring,
+			toolName: request.toolName,
+			resource: request.resource,
+			params: request.params,
+			actionId: binding.actionId,
+			correlationId: binding.correlationId,
+			binding,
+			guardDecision: authorized.guard.decision,
+		};
+		let brokerResult: BrokerResult;
 		try {
-			const result = await handler(request.params);
-			const receipt = await this.complete(authorized, result, false);
-			return {
-				ok: true,
-				denied: false,
-				reason: authorized.reason,
-				policy: authorized.policy,
-				guard: authorized.guard,
-				receipt,
-				result,
-			};
+			brokerResult = await this.options.broker.execute(brokerRequest, () => handler(boundRequest.params));
 		} catch (error) {
-			const receipt = await this.complete(authorized, error, true);
-			return {
-				ok: false,
-				denied: false,
-				reason: error instanceof Error ? error.message : String(error),
-				policy: authorized.policy,
-				guard: authorized.guard,
-				receipt,
-				error: error instanceof Error ? error.message : String(error),
-			};
+			const reason = "Security broker unavailable: " + (error instanceof Error ? error.message : String(error));
+			return await this.deniedResult(authorized, boundRequest, reason, binding);
 		}
+		if (!brokerResult.ok) {
+			return await this.deniedResult(authorized, boundRequest, brokerResult.reason, binding);
+		}
+		const receipt = await this.complete({ ...authorized, request: boundRequest }, brokerResult.result, false);
+		return {
+			ok: true,
+			denied: false,
+			reason: brokerResult.reason,
+			policy: authorized.policy,
+			guard: authorized.guard,
+			receipt,
+			result: brokerResult.result,
+		};
+	}
+
+	private createBinding(request: GovernedToolRequest): ActionBinding | undefined {
+		const security = this.options.security;
+		if (!security?.identitySecret) return undefined;
+		const ttl = Math.min(5_000, security.maxTtlMs);
+		if (ttl <= 0) return undefined;
+		const now = Date.now();
+		const unsigned = {
+			actionId: request.actionId ?? randomUUID(),
+			correlationId: request.correlationId ?? randomUUID(),
+			nonce: randomUUID(),
+			issuedAt: now,
+			expiresAt: now + ttl,
+			argumentHash: computeActionHash(request.toolName, request.resource ?? "", request.params),
+			actorId: request.actorId,
+		};
+		return { ...unsigned, signature: signBinding(unsigned, security.identitySecret) };
+	}
+
+	private async deniedResult(
+		authorized: AuthorizedAction,
+		request: GovernedToolRequest,
+		reason: string,
+		binding?: ActionBinding,
+	): Promise<GovernedToolResult> {
+		const actor = this.options.policy.getIdentity(request.actorId);
+		const receipt = await this.options.evidence.append({
+			actorId: actor.agentId,
+			actorRing: actor.ring,
+			action: "tool." + request.toolName,
+			resource: request.resource ?? "",
+			toolName: request.toolName,
+			decision: "deny",
+			outcome: "denied",
+			reason,
+			actionId: binding?.actionId ?? request.actionId,
+			correlationId: binding?.correlationId ?? request.correlationId,
+			argumentHash: binding?.argumentHash ?? request.argumentHash,
+			nonce: binding?.nonce,
+			expiresAt: binding?.expiresAt,
+		});
+		return {
+			ok: false,
+			denied: true,
+			reason,
+			policy: authorized.policy,
+			guard: authorized.guard,
+			receipt,
+		};
 	}
 }
 

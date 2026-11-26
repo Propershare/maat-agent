@@ -2,6 +2,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { SideEffectBroker } from "../src/governance/broker.js";
 import {
 	GitMaatEvidenceLog,
 	GovernedToolRuntime,
@@ -36,6 +37,12 @@ function setup(guard?: TehutiGuard) {
 		writeFileSync(join(root, "shell-executed"), command);
 		return { command };
 	});
+	const security = { identitySecret: "test-secret", maxTtlMs: 120_000, replayStore: new InMemoryReplayStore() };
+	const broker = new SideEffectBroker({
+		identitySecret: "test-secret",
+		maxTtlMs: 120_000,
+		replayStore: new InMemoryReplayStore(),
+	});
 	const runtime = new GovernedToolRuntime({
 		policy,
 		guard: guard ?? new PolicyGuard(policy),
@@ -44,6 +51,8 @@ function setup(guard?: TehutiGuard) {
 			["fixture_write", write],
 			["bash", shell],
 		]),
+		security,
+		broker,
 	});
 	return { root, evidencePath, evidence, runtime, write, shell };
 }

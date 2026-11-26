@@ -142,28 +142,14 @@ describe("automatic sandbox provisioner", () => {
 			guard,
 			evidence,
 			security: { identitySecret: SECRET, maxTtlMs: 120_000, replayStore: new InMemoryReplayStore() },
+			broker,
 			tools: new Map([
 				[
 					"protected_write",
-					async (toolParams: unknown) => {
-						const result = await broker.execute(
-							{
-								actorId: "outer-agent",
-								actorRing: "outer-ring",
-								toolName: "protected_write",
-								params: toolParams,
-								actionId: binding.actionId,
-								correlationId: binding.correlationId,
-								binding,
-								guardDecision: "allow",
-							},
-							async () => {
-								const { writeFile } = await import("node:fs/promises");
-								await writeFile(target, "runtime-authorized", { mode: 0o600 });
-							},
-						);
-						if (!result.ok) throw new Error(result.reason);
-						return result.result;
+					async (_toolParams: unknown) => {
+						const { writeFile } = await import("node:fs/promises");
+						await writeFile(target, "runtime-authorized", { mode: 0o600 });
+						return { target };
 					},
 				],
 			]),

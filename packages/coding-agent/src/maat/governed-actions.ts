@@ -50,6 +50,12 @@ export class GovernedActionService {
 			};
 		}
 
+		if (!this.broker || typeof this.broker.execute !== "function") {
+			const reason = "Security broker is required";
+			const receipt = await this.recordBrokerDenial(request, authorized, reason);
+			return { ok: false, denied: true, reason, receipt };
+		}
+
 		const brokerRequest: BrokerRequest = {
 			actorId: request.actorId,
 			actorRing: authorized.policy.ring,
