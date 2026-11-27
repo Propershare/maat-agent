@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { BrokerRequest, BrokerResult } from "../governance/broker.js";
 import type {
 	AuthorizedAction,
@@ -6,6 +7,12 @@ import type {
 	GovernedToolRequest,
 	GovernedToolRuntime,
 } from "../governance/index.js";
+import {
+	buildExecutionIntent,
+	type ExecutionIntentJournalAppend,
+	type IntentHandoffResult,
+	journalExecutionIntentHandoff,
+} from "../governance/intent-handoff.js";
 import type { ActionBinding } from "../governance/security.js";
 
 export interface BrokerClient {
@@ -36,6 +43,7 @@ export class GovernedActionService {
 	constructor(
 		private readonly runtime: GovernedToolRuntime,
 		private readonly broker: BrokerClient,
+		private readonly intentJournal: ExecutionIntentJournalAppend,
 		private readonly evidence?: GitMaatEvidenceLog,
 	) {}
 
@@ -56,6 +64,35 @@ export class GovernedActionService {
 			return { ok: false, denied: true, reason, receipt };
 		}
 
+		// Stage 2B: a governed effect may only proceed after its execution
+		// intent is durable in the journal; the matching release claim is
+		// carried to the broker, which claims it immediately before the effect.
+		let handoff: IntentHandoffResult;
+		try {
+			handoff = await journalExecutionIntentHandoff({
+				journal: this.intentJournal,
+				releaseId: "release-" + request.security.actionId,
+				intent: buildExecutionIntent({
+					actionId: request.security.actionId,
+					correlationId: request.security.correlationId,
+					actorId: request.actorId,
+					actorRing: authorized.policy.ring,
+					operation: request.toolName,
+					resource: request.resource ?? "tool:" + request.toolName,
+					argumentHash: request.security.argumentHash,
+					guardDecisionReference: authorized.guard.explanationId ?? "guard:" + request.security.actionId,
+					policyVersion: authorized.guard.policyVersion ?? "unversioned",
+					bindingReference:
+						"binding:" + createHash("sha256").update(JSON.stringify(request.security)).digest("hex"),
+				}),
+			});
+		} catch (error) {
+			const reason =
+				"Execution intent journal unavailable: " + (error instanceof Error ? error.message : String(error));
+			const receipt = await this.recordBrokerDenial(request, authorized, reason);
+			return { ok: false, denied: true, reason, receipt };
+		}
+
 		const brokerRequest: BrokerRequest = {
 			actorId: request.actorId,
 			actorRing: authorized.policy.ring,
@@ -66,6 +103,7 @@ export class GovernedActionService {
 			correlationId: request.security.correlationId,
 			binding: request.security,
 			guardDecision: authorized.guard.decision,
+			releaseClaim: handoff.releaseClaim,
 		};
 
 		let brokerResult: BrokerResult;

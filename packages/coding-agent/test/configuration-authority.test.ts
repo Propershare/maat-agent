@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SideEffectBroker } from "../src/governance/broker.js";
+import { FileExecutionIntentJournal } from "../src/governance/execution-intent-journal.js";
 import {
 	GitMaatEvidenceLog,
 	GovernedToolRuntime,
@@ -38,10 +39,14 @@ function setup(guard?: TehutiGuard) {
 		return { command };
 	});
 	const security = { identitySecret: "test-secret", maxTtlMs: 120_000, replayStore: new InMemoryReplayStore() };
+	const intentJournal = new FileExecutionIntentJournal({
+		path: join(root, "execution-intents.jsonl"),
+	});
 	const broker = new SideEffectBroker({
 		identitySecret: "test-secret",
 		maxTtlMs: 120_000,
 		replayStore: new InMemoryReplayStore(),
+		releaseStore: intentJournal,
 	});
 	const runtime = new GovernedToolRuntime({
 		policy,
@@ -53,6 +58,7 @@ function setup(guard?: TehutiGuard) {
 		]),
 		security,
 		broker,
+		intentJournal,
 	});
 	return { root, evidencePath, evidence, runtime, write, shell };
 }
@@ -162,11 +168,15 @@ describe("Milestone 1A configuration authority", () => {
 		const security = { ...unsigned, signature: signBinding(unsigned, "test-secret") };
 		const policy = new MaatPolicyEngine([MAAT_DEFAULT_POLICY]);
 		policy.registerAgent("outer-agent", "outer-ring");
+		const secureIntentJournal = new FileExecutionIntentJournal({
+			path: join(root, "execution-intents.jsonl"),
+		});
 		const secureRuntime = new GovernedToolRuntime({
 			policy,
 			guard: new PolicyGuard(policy),
 			evidence,
 			tools: new Map([["fixture_write", write]]),
+			intentJournal: secureIntentJournal,
 			security: { identitySecret: "test-secret", maxTtlMs: 120_000, replayStore: new InMemoryReplayStore() },
 		});
 		const service = new GovernedActionService(
@@ -176,6 +186,7 @@ describe("Milestone 1A configuration authority", () => {
 					throw new Error("broker down");
 				},
 			},
+			secureIntentJournal,
 			evidence,
 		);
 		const result = await service.execute({

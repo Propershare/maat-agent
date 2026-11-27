@@ -15,6 +15,7 @@ import {
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SideEffectBroker } from "../src/governance/broker.js";
+import { FileExecutionIntentJournal } from "../src/governance/execution-intent-journal.js";
 import {
 	createGovernanceHooks,
 	GitMaatEvidenceLog,
@@ -79,6 +80,9 @@ function setup(guard: TehutiGuard) {
 	policy.registerAgent("outer-agent", "outer-ring");
 	policy.registerAgent("inner-agent", "inner-ring");
 	const evidence = new GitMaatEvidenceLog(join(root, "receipts.jsonl"));
+	const intentJournal = new FileExecutionIntentJournal({
+		path: join(root, "execution-intents.jsonl"),
+	});
 	const tool = vi.fn(async (params: unknown) => {
 		writeFileSync((params as { path: string }).path, "executed");
 		return { ok: true };
@@ -88,6 +92,7 @@ function setup(guard: TehutiGuard) {
 		identitySecret: "test-secret",
 		maxTtlMs: 120_000,
 		replayStore: new InMemoryReplayStore(),
+		releaseStore: intentJournal,
 	});
 	const runtime = new GovernedToolRuntime({
 		policy,
@@ -96,6 +101,7 @@ function setup(guard: TehutiGuard) {
 		tools: new Map([["fixture_write", tool]]),
 		security,
 		broker,
+		intentJournal,
 	});
 	return { root, evidence, tool, runtime };
 }

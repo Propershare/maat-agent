@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SideEffectBroker } from "../src/governance/broker.js";
+import { FileExecutionIntentJournal } from "../src/governance/execution-intent-journal.js";
 import {
 	GitMaatEvidenceLog,
 	GovernedToolRuntime,
@@ -30,11 +31,13 @@ function setup() {
 	const evidence = new GitMaatEvidenceLog(join(root, "receipts.jsonl"));
 	const runtimeReplay = new InMemoryReplayStore();
 	const brokerReplay = new InMemoryReplayStore();
+	const intentJournal = new FileExecutionIntentJournal({ path: join(root, "execution-intents.jsonl") });
 	const runtime = new GovernedToolRuntime({
 		policy,
 		guard: new PolicyGuard(policy),
 		evidence,
 		tools: new Map(),
+		intentJournal,
 		security: { identitySecret: secret, maxTtlMs: 10_000, replayStore: runtimeReplay },
 	});
 	const handler = vi.fn(async () => {
@@ -45,14 +48,15 @@ function setup() {
 		identitySecret: secret,
 		maxTtlMs: 10_000,
 		replayStore: brokerReplay,
+		releaseStore: intentJournal,
 	});
 	const client: BrokerClient = {
 		async execute(request) {
 			return await broker.execute(request, async () => handler());
 		},
 	};
-	const service = new GovernedActionService(runtime, client, evidence);
-	return { root, target, secret, handler, evidence, service };
+	const service = new GovernedActionService(runtime, client, intentJournal, evidence);
+	return { root, target, secret, handler, evidence, service, intentJournal };
 }
 
 function bindingFor(
@@ -135,7 +139,7 @@ describe("mandatory GovernedActionService broker path", () => {
 	});
 
 	it("fails closed when the broker is unavailable", async () => {
-		const { target, secret, handler, evidence, service } = setup();
+		const { target, secret, handler, evidence, service, intentJournal } = setup();
 		const params = { path: target };
 		const unavailable = new GovernedActionService(
 			(service as unknown as { runtime: GovernedToolRuntime }).runtime,
@@ -144,6 +148,7 @@ describe("mandatory GovernedActionService broker path", () => {
 					throw new Error("broker offline");
 				},
 			},
+			intentJournal,
 			evidence,
 		);
 		const result = await unavailable.execute({

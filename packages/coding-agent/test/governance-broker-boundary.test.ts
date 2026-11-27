@@ -2,6 +2,8 @@ import { readFile, rm, writeFile } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { FileExecutionIntentJournal } from "../src/governance/execution-intent-journal.js";
+import { buildExecutionIntent, buildReleaseClaim } from "../src/governance/intent-handoff.js";
 import { Sandbox } from "../src/governance/sandbox-provisioner.js";
 import {
 	computeActionHash,
@@ -44,8 +46,29 @@ function request(params: unknown, overrides: Record<string, unknown> = {}) {
 		correlationId: "boundary-corr-1",
 		binding: signed(params),
 		guardDecision: "allow" as const,
+		releaseClaim: claimFor(params),
 		...overrides,
 	};
+}
+
+function executionIntent(params: unknown) {
+	return buildExecutionIntent({
+		actionId: "boundary-action-1",
+		correlationId: "boundary-corr-1",
+		actorId: "outer-agent",
+		actorRing: "outer-ring",
+		operation: "external_write",
+		resource: String((params as { path?: string }).path ?? "external://boundary"),
+		argumentHash: computeActionHash("external_write", "", params),
+		guardDecisionReference: "guard:boundary-test",
+		policyVersion: "boundary-test-policy-v1",
+		bindingReference: "binding:boundary-test",
+		timestamp: new Date(NOW).toISOString(),
+	});
+}
+
+function claimFor(params: unknown) {
+	return buildReleaseClaim(executionIntent(params), "release-boundary-action-1");
 }
 
 function send(socketPath: string, payload: unknown): Promise<unknown> {
@@ -74,6 +97,9 @@ describe("enforced sandbox + external broker boundary", () => {
 		sandboxes.push(sandbox);
 		const target = await sandbox.writeProtectedFile("boundary-secret.txt", "protected-secret");
 		const socketPath = join(sandbox.workDir, "broker.sock");
+		const intentJournal = new FileExecutionIntentJournal({
+			path: join(sandbox.workDir, "execution-intents.jsonl"),
+		});
 		const operation = vi.fn(async () => {
 			const { writeFile } = await import("node:fs/promises");
 			await writeFile(target, "authorized", { mode: 0o600 });
@@ -84,11 +110,13 @@ describe("enforced sandbox + external broker boundary", () => {
 			identitySecret: SECRET,
 			maxTtlMs: 120_000,
 			replayStore: new InMemoryReplayStore(),
+			releaseStore: intentJournal,
 			operations: new Map([["external_write", { run: operation }]]),
 		});
 		await server.start();
 
 		const params = { path: target };
+		await intentJournal.append(executionIntent(params));
 		const first = (await send(socketPath, { request: request(params), operation: "external_write" })) as {
 			ok: boolean;
 			executed: boolean;

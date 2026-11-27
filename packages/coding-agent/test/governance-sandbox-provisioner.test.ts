@@ -2,12 +2,14 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SideEffectBroker } from "../src/governance/broker.js";
+import { FileExecutionIntentJournal } from "../src/governance/execution-intent-journal.js";
 import {
 	GitMaatEvidenceLog,
 	GovernedToolRuntime,
 	MaatPolicyEngine,
 	type TehutiGuard,
 } from "../src/governance/index.js";
+import { buildExecutionIntent, journalExecutionIntentHandoff } from "../src/governance/intent-handoff.js";
 import { detectSandboxCapabilities, Sandbox, SandboxProvisionError } from "../src/governance/sandbox-provisioner.js";
 import {
 	computeActionHash,
@@ -81,9 +83,33 @@ describe("automatic sandbox provisioner", () => {
 		sandboxes.push(sandbox);
 		const target = await sandbox.writeProtectedFile("broker-result.txt", "initial");
 		const replayStore = new InMemoryReplayStore();
-		const broker = new SideEffectBroker({ identitySecret: SECRET, maxTtlMs: 120_000, replayStore });
+		const intentJournal = new FileExecutionIntentJournal({
+			path: join(sandbox.root, "execution-intents-broker.jsonl"),
+		});
+		const broker = new SideEffectBroker({
+			identitySecret: SECRET,
+			maxTtlMs: 120_000,
+			replayStore,
+			releaseStore: intentJournal,
+		});
 		const params = { name: "broker-result.txt" };
 		const binding = signed(params);
+		const handoff = await journalExecutionIntentHandoff({
+			journal: intentJournal,
+			releaseId: "release-" + binding.actionId,
+			intent: buildExecutionIntent({
+				actionId: binding.actionId,
+				correlationId: binding.correlationId,
+				actorId: "outer-agent",
+				actorRing: "outer-ring",
+				operation: "protected_write",
+				resource: "protected://broker-result.txt",
+				argumentHash: binding.argumentHash,
+				guardDecisionReference: "guard:sandbox-broker-handoff",
+				policyVersion: "sandbox-provisioner-test",
+				bindingReference: "binding:" + binding.actionId,
+			}),
+		});
 		const operation = vi.fn(async () => {
 			const { writeFile } = await import("node:fs/promises");
 			await writeFile(target, "authorized", { mode: 0o600 });
@@ -98,6 +124,7 @@ describe("automatic sandbox provisioner", () => {
 				correlationId: binding.correlationId,
 				binding,
 				guardDecision: "allow",
+				releaseClaim: handoff.releaseClaim,
 			},
 			operation,
 		);
@@ -115,6 +142,7 @@ describe("automatic sandbox provisioner", () => {
 				correlationId: binding.correlationId,
 				binding,
 				guardDecision: "allow",
+				releaseClaim: handoff.releaseClaim,
 			},
 			operation,
 		);
@@ -126,10 +154,14 @@ describe("automatic sandbox provisioner", () => {
 		const sandbox = await Sandbox.provision();
 		sandboxes.push(sandbox);
 		const target = await sandbox.writeProtectedFile("runtime-result.txt", "initial");
+		const intentJournal = new FileExecutionIntentJournal({
+			path: join(sandbox.root, "execution-intents-runtime.jsonl"),
+		});
 		const broker = new SideEffectBroker({
 			identitySecret: SECRET,
 			maxTtlMs: 120_000,
 			replayStore: new InMemoryReplayStore(),
+			releaseStore: intentJournal,
 		});
 		const policy = new MaatPolicyEngine();
 		policy.registerAgent("outer-agent", "outer-ring", "Synthetic Agent");
@@ -141,6 +173,7 @@ describe("automatic sandbox provisioner", () => {
 			policy,
 			guard,
 			evidence,
+			intentJournal,
 			security: { identitySecret: SECRET, maxTtlMs: 120_000, replayStore: new InMemoryReplayStore() },
 			broker,
 			tools: new Map([
@@ -158,7 +191,6 @@ describe("automatic sandbox provisioner", () => {
 			actorId: "outer-agent",
 			toolName: "protected_write",
 			params,
-			resource: "",
 			security: binding,
 		});
 		expect(result.ok).toBe(true);

@@ -1,7 +1,8 @@
 import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
 	EXECUTION_INTENT_SCHEMA_VERSION,
@@ -11,8 +12,8 @@ import {
 } from "../src/governance/execution-intent-journal.js";
 
 const tempDirs: string[] = [];
-const tsx = join(process.cwd(), "..", "..", "node_modules", ".bin", "tsx");
-const fixture = join(process.cwd(), "test", "fixtures", "execution-intent-journal-writer.ts");
+const tsx = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "node_modules", ".bin", "tsx");
+const fixture = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "execution-intent-journal-writer.ts");
 
 afterEach(() => {
 	for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });

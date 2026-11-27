@@ -1,7 +1,10 @@
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import type { TehutiGuard } from "../src/governance/index.js";
+import type { GovernedResearchOptions } from "../src/maat/governed-research.js";
 import { Ka2ResearchEngine } from "../src/maat/ka2-research-engine.js";
 import { LocalDocumentSource } from "../src/maat/local-document-source.js";
 import { MethodologyLoader } from "../src/maat/methodology-loader.js";
@@ -12,6 +15,26 @@ import {
 } from "../src/maat/research-methods.js";
 import type { ResearchGuard } from "../src/maat/researcher.js";
 import { createTestGateway } from "./ka2-test-governance.js";
+
+async function journalFixture(overrides: Partial<GovernedResearchOptions> = {}) {
+	const journalDir = await mkdtemp(join(tmpdir(), "ka2-intent-journal-"));
+	try {
+		const fixture = await createTestGateway({
+			intentJournalPath: join(journalDir, "execution-intents.jsonl"),
+			...overrides,
+		});
+		return {
+			...fixture,
+			cleanup: async () => {
+				await fixture.cleanup();
+				await rm(journalDir, { recursive: true, force: true });
+			},
+		};
+	} catch (error) {
+		await rm(journalDir, { recursive: true, force: true });
+		throw error;
+	}
+}
 
 const corpusPath =
 	process.env.MAAT_UKMT_CORPUS ?? "/home/suspect/.n8n/maatlangchain/docs/art_of_research/25_Research_Template.txt";
@@ -36,7 +59,7 @@ function governedSource(gateway: Awaited<ReturnType<typeof createTestGateway>>["
 
 describe("Ka2 operational research engine", () => {
 	it("loads KA2 and Case Study, executes steps, retrieves real local documents, and traces evidence", async () => {
-		const fixture = await createTestGateway();
+		const fixture = await journalFixture();
 		try {
 			const source = governedSource(fixture.gateway);
 			const engine = new Ka2ResearchEngine(source, {
@@ -97,7 +120,7 @@ describe("Ka2 operational research engine", () => {
 	});
 
 	it("rejects unverified capabilities and keeps publication non-executable", async () => {
-		const fixture = await createTestGateway();
+		const fixture = await journalFixture();
 		try {
 			const engine = new Ka2ResearchEngine(governedSource(fixture.gateway), {
 				guard: allow,
@@ -116,7 +139,7 @@ describe("Ka2 operational research engine", () => {
 
 	it("fails closed when governed guard denies access", async () => {
 		const deny: TehutiGuard = { decide: async () => ({ decision: "deny", reason: "guard denied" }) };
-		const fixture = await createTestGateway({ guard: deny });
+		const fixture = await journalFixture({ guard: deny });
 		try {
 			const engine = new Ka2ResearchEngine(governedSource(fixture.gateway), {
 				guard: allow,

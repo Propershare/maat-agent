@@ -26,6 +26,7 @@ export async function createTestGateway(
 	const gateway = new GovernedResearchGateway({
 		actorId: TEST_ACTOR,
 		evidencePath,
+		intentJournalPath: join(dir, "execution-intents.jsonl"),
 		guard: createKa2ResearchGuard(TEST_ACTOR),
 		security: testSecurity(),
 		...overrides,

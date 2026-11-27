@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SideEffectBroker } from "../src/governance/broker.js";
+import { FileExecutionIntentJournal } from "../src/governance/execution-intent-journal.js";
 import {
 	GitMaatEvidenceLog,
 	GovernedToolRuntime,
@@ -33,6 +34,7 @@ function setup() {
 	policy.registerAgent("outer-agent", "outer-ring");
 	policy.registerAgent("middle-agent", "middle-ring");
 	const evidence = new GitMaatEvidenceLog(join(root, "receipts.jsonl"));
+	const intentJournal = new FileExecutionIntentJournal({ path: join(root, "execution-intents.jsonl") });
 	const tool = vi.fn(async (params: unknown) => {
 		writeFileSync((params as { path: string }).path, "executed");
 		return { ok: true };
@@ -46,6 +48,7 @@ function setup() {
 		identitySecret: SECRET,
 		maxTtlMs: 120_000,
 		replayStore: new InMemoryReplayStore(),
+		releaseStore: intentJournal,
 	});
 	const runtime = new GovernedToolRuntime({
 		policy,
@@ -54,6 +57,7 @@ function setup() {
 		tools: new Map([["fixture_write", tool]]),
 		security,
 		broker,
+		intentJournal,
 	});
 	return { root, runtime, evidence, tool };
 }
@@ -188,16 +192,19 @@ describe("governance security hardening", () => {
 		const policy = new MaatPolicyEngine([MAAT_DEFAULT_POLICY]);
 		policy.registerAgent("outer-agent", "outer-ring");
 		const evidence = new GitMaatEvidenceLog(join(root, "no-security.jsonl"));
+		const noSecurityIntentJournal = new FileExecutionIntentJournal({ path: join(root, "no-security-intents.jsonl") });
 		const noSecurityBroker = new SideEffectBroker({
 			identitySecret: SECRET,
 			maxTtlMs: 120_000,
 			replayStore: new InMemoryReplayStore(),
+			releaseStore: noSecurityIntentJournal,
 		});
 		const noSecurity = new GovernedToolRuntime({
 			policy,
 			guard: new PolicyGuard(policy),
 			evidence,
 			tools: new Map([["fixture_write", tool]]),
+			intentJournal: noSecurityIntentJournal,
 			broker: noSecurityBroker,
 		});
 		const params = { path: join(root, "no-security.txt") };

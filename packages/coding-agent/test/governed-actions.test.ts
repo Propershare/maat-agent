@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BrokerRequest, BrokerResult } from "../src/governance/broker.js";
+import { FileExecutionIntentJournal } from "../src/governance/execution-intent-journal.js";
 import {
 	type AgentRing,
 	GitMaatEvidenceLog,
@@ -83,11 +84,13 @@ async function setup(ring: AgentRing = "outer-ring", guardOverride?: TehutiGuard
 	policy.registerAgent("agent-1", ring);
 	const guard = guardOverride ?? new PolicyGuard(policy);
 	const evidence = new GitMaatEvidenceLog(join(root, "evidence.jsonl"));
+	const intentJournal = new FileExecutionIntentJournal({ path: join(root, "execution-intents.jsonl") });
 	const runtime = new GovernedToolRuntime({
 		policy,
 		guard,
 		evidence,
 		tools,
+		intentJournal,
 		security: {
 			identitySecret: SECRET,
 			maxTtlMs: 60_000,
@@ -100,11 +103,12 @@ async function setup(ring: AgentRing = "outer-ring", guardOverride?: TehutiGuard
 		identitySecret: SECRET,
 		maxTtlMs: 60_000,
 		replayStore: new InMemoryReplayStore(),
+		releaseStore: intentJournal,
 		operations,
 	});
 	await server.start();
 	servers.push(server);
-	const service = new GovernedActionService(runtime, new SocketBrokerClient(socketPath), evidence);
+	const service = new GovernedActionService(runtime, new SocketBrokerClient(socketPath), intentJournal, evidence);
 	return { root, service, evidence, operations };
 }
 
@@ -112,7 +116,9 @@ function action(
 	actorId: string,
 	toolName: string,
 	params: unknown,
-	resource = "",
+	// Stage 2B: the execution intent journal requires a non-empty resource;
+	// the pre-journal default "" is no longer a legal governed side effect.
+	resource = "tool:" + toolName,
 ): { actorId: string; toolName: string; resource: string; params: unknown; security: ActionBinding } {
 	return { actorId, toolName, resource, params, security: bindingFor(actorId, toolName, resource, params) };
 }

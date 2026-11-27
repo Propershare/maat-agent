@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { type BrokerRequest, type BrokerResult, SideEffectBroker } from "../governance/broker.js";
+import { FileExecutionIntentJournal } from "../governance/execution-intent-journal.js";
 import {
 	type EvidenceReceipt,
 	GitMaatEvidenceLog,
@@ -30,6 +31,7 @@ export interface GovernedReadResult<T> {
 export interface GovernedResearchOptions {
 	actorId: string;
 	evidencePath: string;
+	intentJournalPath: string;
 	guard: TehutiGuard;
 	security: SecurityConfig;
 }
@@ -74,12 +76,17 @@ export class GovernedResearchGateway {
 	constructor(options: GovernedResearchOptions) {
 		if (!options.actorId?.trim()) throw new Error("explicit actor identity is required");
 		if (!options.evidencePath?.trim()) throw new Error("explicit evidence storage path is required");
+		if (!options.intentJournalPath?.trim())
+			throw new Error("explicit execution intent journal path is required for governed side effects");
 		if (!options.guard) throw new Error("explicit guard adapter is required");
 		if (!options.security?.identitySecret?.trim()) throw new Error("explicit signing secret is required");
 		if (!options.security?.replayStore) throw new Error("explicit replay store is required");
 		if (!(options.security.maxTtlMs > 0)) throw new Error("explicit authorization TTL is required");
 		this.actorId = options.actorId;
 		this.evidence = new GitMaatEvidenceLog(options.evidencePath);
+		// One durable journal serves runtime append, broker release claim, and
+		// verification: Stage 2B handoff has exactly one source of truth.
+		const intentJournal = new FileExecutionIntentJournal({ path: options.intentJournalPath });
 		const policy = new MaatPolicyEngine([researchPolicy]);
 		policy.registerAgent(this.actorId, "outer-ring", "Ka2 Master Researcher");
 		const guard = options.guard;
@@ -113,12 +120,20 @@ export class GovernedResearchGateway {
 			guard,
 			evidence: this.evidence,
 			tools,
-			security: this.security,
+			security: options.security,
+			intentJournal,
 		});
 		const broker = new SideEffectBroker({
-			identitySecret: this.security.identitySecret,
-			maxTtlMs: this.security.maxTtlMs,
+			identitySecret: options.security.identitySecret,
+			maxTtlMs: options.security.maxTtlMs,
+			// The broker must NOT share the runtime's replay store: GovernedActionService
+			// validates the same signed binding at runtime.authorize and again at
+			// broker.execute, so a shared store consumes the nonce twice and denies the
+			// first legitimate action as "replay detected". Each layer keeps its own
+			// single-use replay defence; cross-layer single-use is enforced durably by
+			// the Stage 2B execution-intent claim, which releaseStore consumes exactly once.
 			replayStore: new InMemoryReplayStore(),
+			releaseStore: intentJournal,
 		});
 		const brokerClient: BrokerClient = {
 			execute: async (request: BrokerRequest): Promise<BrokerResult> => {
@@ -129,7 +144,7 @@ export class GovernedResearchGateway {
 				return await broker.execute(request, () => operation.run(request.params));
 			},
 		};
-		this.service = new GovernedActionService(runtime, brokerClient, this.evidence);
+		this.service = new GovernedActionService(runtime, brokerClient, intentJournal, this.evidence);
 	}
 
 	async loadMethodology(methodId: string, path: string): Promise<GovernedReadResult<Buffer>> {

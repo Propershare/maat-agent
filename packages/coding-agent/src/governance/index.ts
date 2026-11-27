@@ -1,9 +1,15 @@
 // biome-ignore-all lint/suspicious/noThenProperty: the Ma'at policy schema defines the rule outcome as "then".
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import { appendFile, mkdir, readFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { BrokerRequest, BrokerResult } from "./broker.js";
 import { checkConfigurationAuthority } from "./configuration-authority.js";
+import {
+	buildExecutionIntent,
+	type ExecutionIntentJournalAppend,
+	type IntentHandoffResult,
+	journalExecutionIntentHandoff,
+} from "./intent-handoff.js";
 import {
 	type ActionBinding,
 	computeActionHash,
@@ -370,6 +376,12 @@ export interface BrokerExecution {
 	execute(request: BrokerRequest, operation: () => Promise<unknown> | unknown): Promise<BrokerResult>;
 }
 
+function computeBindingHash(identitySecret: string, binding: ActionBinding): string {
+	return createHmac("sha256", identitySecret)
+		.update([binding.actionId, binding.correlationId, binding.argumentHash, binding.signature ?? ""].join("\n"))
+		.digest("hex");
+}
+
 export class GovernedToolRuntime {
 	constructor(
 		private readonly options: {
@@ -379,8 +391,19 @@ export class GovernedToolRuntime {
 			tools: Map<string, ToolHandler>;
 			security?: SecurityConfig;
 			broker?: BrokerExecution;
+			/**
+			 * Stage 2B durable execution intent journal. Required: every
+			 * governed side effect must append a durable execution intent
+			 * before the broker will release it, and the release claim rides
+			 * the broker request. No GovernedToolRuntime exists without it.
+			 */
+			intentJournal: ExecutionIntentJournalAppend;
 		},
-	) {}
+	) {
+		if (!options.intentJournal || typeof options.intentJournal.append !== "function") {
+			throw new Error("GovernedToolRuntime requires a durable execution intent journal");
+		}
+	}
 
 	async authorize(request: GovernedToolRequest): Promise<AuthorizedAction> {
 		const actor = this.options.policy.getIdentity(request.actorId);
@@ -547,6 +570,32 @@ export class GovernedToolRuntime {
 			argumentHash: binding.argumentHash,
 		};
 		const actor = this.options.policy.getIdentity(request.actorId);
+		// Stage 2B: journal the durable execution intent FIRST, then carry the
+		// matching release-claim expectation on the broker request. A journal
+		// failure (duplicate or unverifiable intent) denies before any effect.
+		let handoff: IntentHandoffResult;
+		try {
+			handoff = await journalExecutionIntentHandoff({
+				journal: this.options.intentJournal,
+				releaseId: "release-" + binding.actionId,
+				intent: buildExecutionIntent({
+					actionId: binding.actionId,
+					correlationId: binding.correlationId,
+					actorId: request.actorId,
+					actorRing: actor.ring,
+					operation: request.toolName,
+					resource: request.resource ?? "tool:" + request.toolName,
+					argumentHash: binding.argumentHash,
+					guardDecisionReference: authorized.guard.explanationId ?? "guard:" + binding.actionId,
+					policyVersion: authorized.guard.policyVersion ?? request.policyVersion ?? "unversioned",
+					bindingReference: "binding:" + computeBindingHash(security.identitySecret, binding),
+				}),
+			});
+		} catch (error) {
+			const reason =
+				"Execution intent journal unavailable: " + (error instanceof Error ? error.message : String(error));
+			return await this.deniedResult(authorized, boundRequest, reason, binding);
+		}
 		const brokerRequest: BrokerRequest = {
 			actorId: request.actorId,
 			actorRing: actor.ring,
@@ -557,6 +606,7 @@ export class GovernedToolRuntime {
 			correlationId: binding.correlationId,
 			binding,
 			guardDecision: authorized.guard.decision,
+			releaseClaim: handoff.releaseClaim,
 		};
 		let brokerResult: BrokerResult;
 		try {

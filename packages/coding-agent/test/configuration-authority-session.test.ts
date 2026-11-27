@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { describe, expect, it, vi } from "vitest";
+import { FileExecutionIntentJournal } from "../src/governance/execution-intent-journal.js";
 import {
 	GitMaatEvidenceLog,
 	GovernedToolRuntime,
@@ -33,11 +34,15 @@ describe("Milestone 1A real AgentSession configuration authority", () => {
 		const policy = new MaatPolicyEngine([MAAT_DEFAULT_POLICY]);
 		policy.registerAgent("outer-agent", "outer-ring");
 		const evidence = new GitMaatEvidenceLog(join(root, "receipts.jsonl"));
+		const intentJournal = new FileExecutionIntentJournal({
+			path: join(root, "execution-intents.jsonl"),
+		});
 		const runtime = new GovernedToolRuntime({
 			policy,
 			guard: new PolicyGuard(policy),
 			evidence,
 			tools: new Map(),
+			intentJournal,
 			security: { identitySecret: SECRET, maxTtlMs: 120_000, replayStore: new InMemoryReplayStore() },
 		});
 		const handler = vi.fn(async (request: { params: unknown }) => {
@@ -45,12 +50,13 @@ describe("Milestone 1A real AgentSession configuration authority", () => {
 			if (path) writeFileSync(path, "executed");
 			return { ok: true, denied: false, executed: true, reason: "executed" };
 		});
-		const service = new GovernedActionService(runtime, { execute: handler }, evidence);
+		const service = new GovernedActionService(runtime, { execute: handler }, intentJournal, evidence);
 		const settingsTool = createBrokerAgentTool({
 			service,
 			actorId: "outer-agent",
 			secret: SECRET,
 			name: "settings",
+			resource: "agent-tool:settings",
 			label: "Settings",
 			description: "Change settings",
 			parameters: Type.Object({ mode: Type.String() }),
@@ -60,6 +66,7 @@ describe("Milestone 1A real AgentSession configuration authority", () => {
 			actorId: "outer-agent",
 			secret: SECRET,
 			name: "fixture_write",
+			resource: "agent-tool:fixture_write",
 			label: "Write",
 			description: "Write a file",
 			parameters: Type.Object({ path: Type.String() }),

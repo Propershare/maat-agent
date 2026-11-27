@@ -12,6 +12,7 @@ export interface SecurityBrokerServerOptions {
 	identitySecret: string;
 	maxTtlMs: number;
 	replayStore: ConstructorParameters<typeof SideEffectBroker>[0]["replayStore"];
+	releaseStore: ConstructorParameters<typeof SideEffectBroker>[0]["releaseStore"];
 	operations: Map<string, BrokerOperation>;
 }
 
@@ -29,6 +30,7 @@ export class SecurityBrokerServer {
 			identitySecret: options.identitySecret,
 			maxTtlMs: options.maxTtlMs,
 			replayStore: options.replayStore,
+			releaseStore: options.releaseStore,
 		});
 	}
 

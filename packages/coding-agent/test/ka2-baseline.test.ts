@@ -1,5 +1,9 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import type { GovernedResearchOptions } from "../src/maat/governed-research.js";
 import { Ka2ResearchEngine } from "../src/maat/ka2-research-engine.js";
 import { LocalDocumentSource } from "../src/maat/local-document-source.js";
 import { MethodologyLoader } from "../src/maat/methodology-loader.js";
@@ -15,12 +19,32 @@ const docs = [
 	fileURLToPath(new URL("../../../docs/maat-runtime/MAAT_ISFET_GOVERNANCE.md", import.meta.url)),
 ];
 const allow: ResearchGuard = { authorize: async () => ({ allowed: true, reason: "test allow" }) };
+
+async function journalFixture(overrides: Partial<GovernedResearchOptions> = {}) {
+	const journalDir = await mkdtemp(join(tmpdir(), "ka2-intent-journal-"));
+	try {
+		const fixture = await createTestGateway({
+			intentJournalPath: join(journalDir, "execution-intents.jsonl"),
+			...overrides,
+		});
+		return {
+			...fixture,
+			cleanup: async () => {
+				await fixture.cleanup();
+				await rm(journalDir, { recursive: true, force: true });
+			},
+		};
+	} catch (error) {
+		await rm(journalDir, { recursive: true, force: true });
+		throw error;
+	}
+}
 const question =
 	"What does the Ma'at Runtime architecture document say about the Ka2 Master Researcher, methodology execution, governance, and evidence?";
 
 describe("Ka2 baseline comparison", () => {
 	it("compares methodology execution with the same-source legacy baseline", async () => {
-		const fixture = await createTestGateway();
+		const fixture = await journalFixture();
 		try {
 			const source = new LocalDocumentSource({
 				documents: docs,

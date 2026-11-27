@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SideEffectBroker } from "../src/governance/broker.js";
+import { FileExecutionIntentJournal } from "../src/governance/execution-intent-journal.js";
 import {
 	GitMaatEvidenceLog,
 	GovernedToolRuntime,
@@ -31,6 +32,7 @@ function setup(guard?: TehutiGuard, brokerClient?: BrokerClient) {
 	policy.registerAgent("outer-agent", "outer-ring");
 	policy.registerAgent("inner-agent", "inner-ring");
 	const evidence = new GitMaatEvidenceLog(join(root, "receipts.jsonl"));
+	const intentJournal = new FileExecutionIntentJournal({ path: join(root, "execution-intents.jsonl") });
 	const target = join(root, "ordinary.txt");
 	const handler = vi.fn(async (request: { params: unknown }) => {
 		const path = (request.params as { path?: string }).path ?? target;
@@ -47,22 +49,24 @@ function setup(guard?: TehutiGuard, brokerClient?: BrokerClient) {
 			maxTtlMs: 10_000,
 			replayStore: new InMemoryReplayStore(),
 		},
+		intentJournal,
 	});
 	const broker = new SideEffectBroker({
 		identitySecret: SECRET,
 		maxTtlMs: 10_000,
 		replayStore: new InMemoryReplayStore(),
+		releaseStore: intentJournal,
 	});
 	const client: BrokerClient = brokerClient ?? {
 		async execute(request) {
 			return await broker.execute(request, () => handler(request));
 		},
 	};
-	const service = new GovernedActionService(runtime, client, evidence);
-	return { root, target, handler, evidence, service };
+	const service = new GovernedActionService(runtime, client, intentJournal, evidence);
+	return { root, target, handler, evidence, service, intentJournal };
 }
 
-function toolFor(service: GovernedActionService, actorId = "outer-agent", secret = SECRET) {
+function toolFor(service: GovernedActionService, target: string, actorId = "outer-agent", secret = SECRET) {
 	return createBrokerAgentTool({
 		service,
 		actorId,
@@ -71,15 +75,17 @@ function toolFor(service: GovernedActionService, actorId = "outer-agent", secret
 		label: "Fixture write",
 		description: "Writes a fixture",
 		parameters: Type.Object({ path: Type.String() }),
+		resource: target,
 	});
 }
 
 describe("Milestone 1B-APP Stage 1 mandatory broker", () => {
 	it("A. denies a missing broker without invoking the handler", async () => {
-		const { target, handler, evidence, service } = setup();
+		const { target, handler, evidence, service, intentJournal } = setup();
 		const missingBroker = new GovernedActionService(
 			(service as unknown as { runtime: GovernedToolRuntime }).runtime,
 			undefined as unknown as BrokerClient,
+			intentJournal,
 			evidence,
 		);
 		const tool = createGovernedAgentTool({
@@ -104,7 +110,7 @@ describe("Milestone 1B-APP Stage 1 mandatory broker", () => {
 			},
 		};
 		const { target, handler, evidence, service } = setup(undefined, rejecting);
-		const tool = toolFor(service);
+		const tool = toolFor(service, target);
 		await expect(tool.execute("broker-reject", { path: target })).rejects.toThrow("broker rejected");
 		expect(handler).not.toHaveBeenCalled();
 		expect(existsSync(target)).toBe(false);
@@ -113,7 +119,7 @@ describe("Milestone 1B-APP Stage 1 mandatory broker", () => {
 
 	it("C. denies an invalid binding before the broker or handler", async () => {
 		const { target, handler, evidence, service } = setup();
-		const tool = toolFor(service, "outer-agent", "wrong-secret");
+		const tool = toolFor(service, target, "outer-agent", "wrong-secret");
 		await expect(tool.execute("bad-binding", { path: target })).rejects.toThrow("identity signature invalid");
 		expect(handler).not.toHaveBeenCalled();
 		expect(existsSync(target)).toBe(false);
@@ -122,7 +128,7 @@ describe("Milestone 1B-APP Stage 1 mandatory broker", () => {
 
 	it("D. denies a Guard decision without a side effect", async () => {
 		const { target, handler, evidence, service } = setup();
-		const tool = toolFor(service, "inner-agent");
+		const tool = toolFor(service, target, "inner-agent");
 		await expect(tool.execute("guard-deny", { path: target })).rejects.toThrow();
 		expect(handler).not.toHaveBeenCalled();
 		expect(existsSync(target)).toBe(false);
@@ -136,7 +142,7 @@ describe("Milestone 1B-APP Stage 1 mandatory broker", () => {
 			},
 		};
 		const { target, handler, evidence, service } = setup(unavailable);
-		const tool = toolFor(service);
+		const tool = toolFor(service, target);
 		await expect(tool.execute("guard-down", { path: target })).rejects.toThrow("Governance guard unavailable");
 		expect(handler).not.toHaveBeenCalled();
 		expect(existsSync(target)).toBe(false);
@@ -145,7 +151,7 @@ describe("Milestone 1B-APP Stage 1 mandatory broker", () => {
 
 	it("F. allows an authorized action through the broker exactly once", async () => {
 		const { target, handler, evidence, service } = setup();
-		const tool = toolFor(service);
+		const tool = toolFor(service, target);
 		const result = await tool.execute("authorized", { path: target });
 		expect(result.content[0]).toMatchObject({ type: "text" });
 		expect(handler).toHaveBeenCalledTimes(1);
@@ -154,9 +160,9 @@ describe("Milestone 1B-APP Stage 1 mandatory broker", () => {
 	});
 
 	it("G. preserves Milestone 1A configuration protection", async () => {
-		const { root, handler, evidence, service } = setup();
+		const { root, target, handler, evidence, service } = setup();
 		const protectedPath = join(root, ".maat", "settings.json");
-		const tool = toolFor(service);
+		const tool = toolFor(service, target);
 		await expect(tool.execute("protected-config", { path: protectedPath })).rejects.toThrow(
 			"Governance configuration protected",
 		);

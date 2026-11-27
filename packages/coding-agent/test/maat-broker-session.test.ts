@@ -7,6 +7,7 @@ import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { describe, expect, it, vi } from "vitest";
 import { SideEffectBroker } from "../src/governance/broker.js";
+import { FileExecutionIntentJournal } from "../src/governance/execution-intent-journal.js";
 import {
 	GitMaatEvidenceLog,
 	GovernedToolRuntime,
@@ -70,11 +71,13 @@ function makeService(endpoint: string, root: string) {
 	const policy = new MaatPolicyEngine([MAAT_DEFAULT_POLICY]);
 	policy.registerAgent("outer-agent", "outer-ring");
 	const evidence = new GitMaatEvidenceLog(join(root, "receipts.jsonl"));
+	const intentJournal = new FileExecutionIntentJournal({ path: join(root, "execution-intents.jsonl") });
 	const runtime = new GovernedToolRuntime({
 		policy,
 		guard: new TehutiGuardHttpAdapter({ endpoint, token: "test-token", machineId: "test-machine", timeoutMs: 1000 }),
 		evidence,
 		tools: new Map(),
+		intentJournal,
 		security: { identitySecret: SECRET, maxTtlMs: 10_000, replayStore: new InMemoryReplayStore() },
 	});
 	const handler = vi.fn(async () => {
@@ -85,14 +88,15 @@ function makeService(endpoint: string, root: string) {
 		identitySecret: SECRET,
 		maxTtlMs: 10_000,
 		replayStore: new InMemoryReplayStore(),
+		releaseStore: intentJournal,
 	});
 	const client: BrokerClient = {
 		async execute(request) {
 			return await broker.execute(request, async () => handler());
 		},
 	};
-	const service = new GovernedActionService(runtime, client, evidence);
-	return { target, handler, evidence, runtime, service };
+	const service = new GovernedActionService(runtime, client, intentJournal, evidence);
+	return { target, handler, evidence, runtime, service, intentJournal };
 }
 
 function signedBinding(target: string, invalidSignature = false): ActionBinding {
@@ -115,7 +119,7 @@ describe("complete real-session broker security path", () => {
 		const root = mkdtempSync(join(tmpdir(), "maat-broker-session-"));
 		const guard = await startGuard("allow");
 		try {
-			const { target, handler, evidence, runtime, service } = makeService(guard.endpoint, root);
+			const { target, handler, evidence, runtime, service, intentJournal } = makeService(guard.endpoint, root);
 			const tool = createBrokerAgentTool({
 				service,
 				actorId: "outer-agent",
@@ -185,6 +189,7 @@ describe("complete real-session broker security path", () => {
 						throw new Error("broker offline");
 					},
 				},
+				intentJournal,
 				evidence,
 			);
 			const outage = await brokerOutage.execute({

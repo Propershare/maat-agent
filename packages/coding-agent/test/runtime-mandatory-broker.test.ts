@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SideEffectBroker } from "../src/governance/broker.js";
+import { FileExecutionIntentJournal } from "../src/governance/execution-intent-journal.js";
 import {
 	GitMaatEvidenceLog,
 	GovernedToolRuntime,
@@ -54,6 +55,7 @@ function setup(options: { guard?: TehutiGuard; broker?: boolean; rejecting?: boo
 	policy.registerAgent("outer-agent", "outer-ring");
 	policy.registerAgent("inner-agent", "inner-ring");
 	const evidence = new GitMaatEvidenceLog(join(root, "receipts.jsonl"));
+	const intentJournal = new FileExecutionIntentJournal({ path: join(root, "execution-intents.jsonl") });
 	const target = join(root, "runtime-target.txt");
 	const handler = vi.fn(async (params: unknown) => {
 		writeFileSync((params as { path: string }).path, "executed");
@@ -64,6 +66,7 @@ function setup(options: { guard?: TehutiGuard; broker?: boolean; rejecting?: boo
 		identitySecret: SECRET,
 		maxTtlMs: 120_000,
 		replayStore: new InMemoryReplayStore(),
+		releaseStore: intentJournal,
 	});
 	const brokerExecution = options.rejecting
 		? {
@@ -80,6 +83,7 @@ function setup(options: { guard?: TehutiGuard; broker?: boolean; rejecting?: boo
 		evidence,
 		tools: new Map([["fixture_write", handler]]),
 		security,
+		intentJournal,
 		broker: brokerExecution,
 	});
 	return { root, target, handler, evidence, runtime };
@@ -102,7 +106,7 @@ describe("Milestone 1B-APP Stage 1 lower-level runtime broker", () => {
 	});
 
 	it("denies direct execution when the broker is unavailable", async () => {
-		const { target, handler, evidence } = setup();
+		const { root, target, handler, evidence } = setup();
 		const unavailable = {
 			async execute() {
 				throw new Error("broker offline");
@@ -114,6 +118,7 @@ describe("Milestone 1B-APP Stage 1 lower-level runtime broker", () => {
 			evidence,
 			tools: new Map([["fixture_write", handler]]),
 			security: { identitySecret: SECRET, maxTtlMs: 120_000, replayStore: new InMemoryReplayStore() },
+			intentJournal: new FileExecutionIntentJournal({ path: join(root, "inline-execution-intents.jsonl") }),
 			broker: unavailable,
 		});
 		runtime["options"].policy.registerAgent("outer-agent", "outer-ring");

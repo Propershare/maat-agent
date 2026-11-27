@@ -113,6 +113,34 @@ export interface ExecutionIntentStore {
 	verify(): Promise<VerificationResult>;
 }
 
+export interface ReleaseClaimExpectation {
+	intentId: string;
+	releaseId: string;
+	actionId: string;
+	correlationId: string;
+	actorId: string;
+	actorRing: string;
+	operation: string;
+	resource: string;
+	argumentHash: string;
+	guardDecisionReference: string;
+	policyVersion: string;
+	bindingReference: string;
+}
+
+export interface ReleaseClaimResult {
+	claimed: boolean;
+	duplicate: boolean;
+	uncertain: boolean;
+	releaseId: string;
+	reason: string;
+	record?: ExecutionIntentRecord;
+}
+
+export interface ExecutionIntentReleaseStore {
+	claimRelease(expectation: ReleaseClaimExpectation): Promise<ReleaseClaimResult>;
+}
+
 export interface JournalFileHandle {
 	write(data: Uint8Array): Promise<{ bytesWritten: number }>;
 	sync(): Promise<void>;
@@ -478,13 +506,16 @@ export class FileExecutionIntentVerifier implements ExecutionIntentVerifier {
 	}
 }
 
-export class FileExecutionIntentJournal implements ExecutionIntentStore, ExecutionIntentVerifier {
+export class FileExecutionIntentJournal
+	implements ExecutionIntentStore, ExecutionIntentVerifier, ExecutionIntentReleaseStore
+{
 	private readonly path: string;
 	private readonly io: JournalIO;
 	private readonly now: () => Date;
 	private readonly recoverIncompleteTail: boolean;
 	private readonly lockTimeoutMs: number;
 	private readonly lockRetryMs: number;
+	private readonly commitMarkerPath: string;
 
 	constructor(options: ExecutionIntentJournalOptions) {
 		this.path = resolve(options.path);
@@ -493,6 +524,7 @@ export class FileExecutionIntentJournal implements ExecutionIntentStore, Executi
 		this.recoverIncompleteTail = options.recoverIncompleteTail ?? true;
 		this.lockTimeoutMs = options.lockTimeoutMs ?? 5_000;
 		this.lockRetryMs = options.lockRetryMs ?? 10;
+		this.commitMarkerPath = this.path + ".commit-markers";
 	}
 
 	async append(intent: ExecutionIntent): Promise<DurableIntentAcknowledgment> {
@@ -535,6 +567,7 @@ export class FileExecutionIntentJournal implements ExecutionIntentStore, Executi
 					await handle.close();
 					handle = undefined;
 					await this.io.syncDirectory(dirname(this.path));
+					await this.appendCommitMarker(record);
 					return {
 						durable: true,
 						intentId: record.intentId,
@@ -603,6 +636,108 @@ export class FileExecutionIntentJournal implements ExecutionIntentStore, Executi
 		}
 	}
 
+	private async appendCommitMarker(record: ExecutionIntentRecord): Promise<void> {
+		const transactionId = record.intentId + ":" + record.hash;
+		const base = { transactionId, intentId: record.intentId, sequence: record.sequence, hash: record.hash };
+		await this.appendMarkerLine({ ...base, phase: "begin" });
+		await this.appendMarkerLine({ ...base, phase: "marker" });
+		await this.appendMarkerLine({ ...base, phase: "finish" });
+	}
+
+	private async appendMarkerLine(entry: {
+		transactionId: string;
+		intentId: string;
+		sequence: number;
+		hash: string;
+		phase: string;
+	}): Promise<void> {
+		let handle: JournalFileHandle | undefined;
+		try {
+			handle = await this.io.open(this.commitMarkerPath, "a");
+			await writeAll(handle, Buffer.from(JSON.stringify(entry) + "\n", "utf8"));
+			await handle.sync();
+			await handle.close();
+			handle = undefined;
+			await this.io.syncDirectory(dirname(this.path));
+		} catch (error) {
+			if (handle) {
+				try {
+					await handle.close();
+				} catch {
+					/* best-effort close during error unwinding; the original failure is preserved and reported */
+				}
+			}
+			throw error;
+		}
+	}
+
+	private async readCommitMarkers(): Promise<{
+		transactions: Array<{
+			intentId: string;
+			sequence: number;
+			hash: string;
+			transactionId: string;
+			begin: boolean;
+			marker: boolean;
+			finish: boolean;
+		}>;
+		uncertain: boolean;
+	}> {
+		let text = "";
+		try {
+			text = await this.io.readFile(this.commitMarkerPath);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return { transactions: [], uncertain: false };
+			return { transactions: [], uncertain: true };
+		}
+		const transactions = new Map<
+			string,
+			{
+				intentId: string;
+				sequence: number;
+				hash: string;
+				transactionId: string;
+				begin: boolean;
+				marker: boolean;
+				finish: boolean;
+			}
+		>();
+		for (const line of text.split("\n")) {
+			if (!line.trim()) continue;
+			try {
+				const entry = JSON.parse(line) as {
+					transactionId?: string;
+					intentId?: string;
+					sequence?: number;
+					hash?: string;
+					phase?: string;
+				};
+				if (
+					!entry.transactionId ||
+					!entry.intentId ||
+					!Number.isInteger(entry.sequence) ||
+					!entry.hash ||
+					(entry.phase !== "begin" && entry.phase !== "marker" && entry.phase !== "finish")
+				) {
+					return { transactions: [], uncertain: true };
+				}
+				const transaction = transactions.get(entry.transactionId) ?? {
+					intentId: entry.intentId,
+					sequence: entry.sequence as number,
+					hash: entry.hash,
+					transactionId: entry.transactionId,
+					begin: false,
+					marker: false,
+					finish: false,
+				};
+				transaction[entry.phase] = true;
+				transactions.set(entry.transactionId, transaction);
+			} catch {
+				return { transactions: [], uncertain: true };
+			}
+		}
+		return { transactions: Array.from(transactions.values()), uncertain: false };
+	}
 	private async inspectCommit(intentId: string): Promise<CommitRecoveryResult> {
 		const verification = await this.verify();
 		if (!verification.valid) {
@@ -632,6 +767,155 @@ export class FileExecutionIntentJournal implements ExecutionIntentStore, Executi
 			action: "retry_allowed",
 			message: "No valid persisted record exists for this intent",
 		};
+	}
+
+	async claimRelease(expected: ReleaseClaimExpectation): Promise<ReleaseClaimResult> {
+		await this.io.mkdir(dirname(this.path));
+		return await withPathLock(this.path, async () => {
+			return await this.withFileLock(async () => {
+				const snapshot = await this.snapshot();
+				if (!snapshot.verification.valid) {
+					return {
+						claimed: false,
+						duplicate: false,
+						uncertain: true,
+						releaseId: expected.releaseId,
+						reason: "Journal is not verifiable; release denied",
+					};
+				}
+				const record = snapshot.records.find((entry) => entry.intentId === expected.intentId);
+				if (!record) {
+					return {
+						claimed: false,
+						duplicate: false,
+						uncertain: false,
+						releaseId: expected.releaseId,
+						reason: "Execution intent not found",
+					};
+				}
+				const mismatch =
+					record.actionId !== expected.actionId ||
+					record.correlationId !== expected.correlationId ||
+					record.actorId !== expected.actorId ||
+					record.actorRing !== expected.actorRing ||
+					record.operation !== expected.operation ||
+					record.resource !== expected.resource ||
+					record.argumentHash !== expected.argumentHash ||
+					record.guardDecisionReference !== expected.guardDecisionReference ||
+					record.policyVersion !== expected.policyVersion ||
+					record.bindingReference !== expected.bindingReference;
+				if (mismatch) {
+					return {
+						claimed: false,
+						duplicate: false,
+						uncertain: false,
+						releaseId: expected.releaseId,
+						reason: "Execution intent does not match broker request",
+					};
+				}
+				const markers = await this.readCommitMarkers();
+				if (markers.uncertain) {
+					return {
+						claimed: false,
+						duplicate: false,
+						uncertain: true,
+						releaseId: expected.releaseId,
+						reason: "Commit-marker state is uncertain; release denied",
+					};
+				}
+				const marker = markers.transactions.find(
+					(entry) =>
+						entry.intentId === record.intentId &&
+						entry.sequence === record.sequence &&
+						entry.hash === record.hash &&
+						entry.begin &&
+						entry.marker &&
+						entry.finish,
+				);
+				if (!marker) {
+					return {
+						claimed: false,
+						duplicate: false,
+						uncertain: true,
+						releaseId: expected.releaseId,
+						reason: "No complete durable commit-marker transaction; release denied",
+					};
+				}
+				const claimPath = this.path + ".release-claims";
+				let existing = "";
+				try {
+					existing = await this.io.readFile(claimPath);
+				} catch (error) {
+					if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+						return {
+							claimed: false,
+							duplicate: false,
+							uncertain: true,
+							releaseId: expected.releaseId,
+							reason: "Release-claim journal is unavailable",
+						};
+					}
+				}
+				for (const line of existing.split("\n")) {
+					if (!line.trim()) continue;
+					try {
+						const claim = JSON.parse(line) as { intentId?: string; releaseId?: string };
+						if (claim.intentId === expected.intentId || claim.releaseId === expected.releaseId) {
+							return {
+								claimed: false,
+								duplicate: true,
+								uncertain: false,
+								releaseId: expected.releaseId,
+								reason: "Execution intent already claimed for release",
+							};
+						}
+					} catch {
+						return {
+							claimed: false,
+							duplicate: false,
+							uncertain: true,
+							releaseId: expected.releaseId,
+							reason: "Release-claim journal is corrupt",
+						};
+					}
+				}
+				let handle: JournalFileHandle | undefined;
+				try {
+					handle = await this.io.open(claimPath, "a");
+					await writeAll(
+						handle,
+						Buffer.from(JSON.stringify({ ...expected, claimedAt: this.now().toISOString() }) + "\n", "utf8"),
+					);
+					await handle.sync();
+					await handle.close();
+					handle = undefined;
+					await this.io.syncDirectory(dirname(this.path));
+					return {
+						claimed: true,
+						duplicate: false,
+						uncertain: false,
+						releaseId: expected.releaseId,
+						reason: "Durable release claim established",
+						record,
+					};
+				} catch {
+					if (handle) {
+						try {
+							await handle.close();
+						} catch {
+							/* best-effort close during error unwinding; the original failure is preserved and reported */
+						}
+					}
+					return {
+						claimed: false,
+						duplicate: false,
+						uncertain: true,
+						releaseId: expected.releaseId,
+						reason: "Release-claim persistence is uncertain; execution denied",
+					};
+				}
+			});
+		});
 	}
 
 	async read(intentId: string): Promise<ExecutionIntentRecord | undefined> {

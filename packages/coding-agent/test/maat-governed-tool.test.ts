@@ -5,6 +5,7 @@ import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SideEffectBroker } from "../src/governance/broker.js";
+import { FileExecutionIntentJournal } from "../src/governance/execution-intent-journal.js";
 import {
 	GitMaatEvidenceLog,
 	GovernedToolRuntime,
@@ -39,6 +40,7 @@ function setup(guard?: TehutiGuard) {
 	policy.registerAgent("outer-agent", "outer-ring");
 	policy.registerAgent("inner-agent", "inner-ring");
 	const evidence = new GitMaatEvidenceLog(join(root, "receipts.jsonl"));
+	const intentJournal = new FileExecutionIntentJournal({ path: join(root, "execution-intents.jsonl") });
 	const target = join(root, "tool-output.txt");
 	const handler = vi.fn(async () => {
 		writeFileSync(target, "executed");
@@ -49,19 +51,21 @@ function setup(guard?: TehutiGuard) {
 		guard: guard ?? new PolicyGuard(policy),
 		evidence,
 		tools: new Map(),
+		intentJournal,
 		security: { identitySecret: SECRET, maxTtlMs: 10_000, replayStore: new InMemoryReplayStore() },
 	});
 	const broker = new SideEffectBroker({
 		identitySecret: SECRET,
 		maxTtlMs: 10_000,
 		replayStore: new InMemoryReplayStore(),
+		releaseStore: intentJournal,
 	});
 	const client: BrokerClient = {
 		async execute(request) {
 			return await broker.execute(request, async () => handler());
 		},
 	};
-	const service = new GovernedActionService(runtime, client, evidence);
+	const service = new GovernedActionService(runtime, client, intentJournal, evidence);
 	return { root, target, handler, service, evidence };
 }
 
@@ -74,6 +78,9 @@ function createTool(service: GovernedActionService, actorId = "outer-agent") {
 		label: "Fixture write",
 		description: "Writes a test fixture",
 		parameters: Type.Object({ path: Type.String() }),
+		// Stage 2B: governed side effects require a non-empty resource so the
+		// execution intent journal can record it.
+		resource: "file:fixture_write",
 	});
 }
 
