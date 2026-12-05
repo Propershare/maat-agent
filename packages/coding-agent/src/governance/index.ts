@@ -1,6 +1,7 @@
 // biome-ignore-all lint/suspicious/noThenProperty: the Ma'at policy schema defines the rule outcome as "then".
-import { createHash, createHmac, randomUUID } from "node:crypto";
-import { appendFile, mkdir, readFile } from "node:fs/promises";
+import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { mkdir } from "node:fs/promises";
+import { writeAll } from "./journal-lock.js";
 import { dirname } from "node:path";
 import type { BrokerRequest, BrokerResult } from "./broker.js";
 import { checkConfigurationAuthority } from "./configuration-authority.js";
@@ -17,6 +18,11 @@ import {
 	signBinding,
 	validateActionSecurity,
 } from "./security.js";
+import {
+	type FileLockDomain,
+	nodeJournalIO,
+	withFileLock,
+} from "./journal-lock.js";
 
 export type AgentRing = "inner-ring" | "middle-ring" | "outer-ring";
 
@@ -97,10 +103,23 @@ export interface EvidenceInput {
 	guardExplanationId?: string;
 	nonce?: string;
 	expiresAt?: number;
+	/**
+	 * Stage 2C additive binding fields. When ANY of these is present the
+	 * receipt is stamped `maat-gitmaat-receipt:v2` and MUST carry attemptId +
+	 * bindingHash (evidence-log hardening): the pair verifier can then bind a
+	 * governed execution receipt to an exactly-matching attempt identity
+	 * without ever revealing the HMAC secret (design §6.1). v1 receipts are
+	 * untouched — old lines keep verifying exactly as before.
+	 */
+	attemptId?: string;
+	epoch?: number;
+	bindingHash?: string;
+	logicalIdentity?: string;
+	evidenceRef?: string;
 }
 
 export interface EvidenceReceipt extends EvidenceInput {
-	version: "maat-gitmaat-receipt:v1";
+	version: "maat-gitmaat-receipt:v1" | "maat-gitmaat-receipt:v2";
 	sequence: number;
 	timestamp: string;
 	previousHash: string;
@@ -291,64 +310,321 @@ export interface EvidenceVerification {
 
 const GENESIS_HASH = "GENESIS";
 const EVIDENCE_VERSION = "maat-gitmaat-receipt:v1" as const;
+const EVIDENCE_VERSION_2C = "maat-gitmaat-receipt:v2" as const;
+
+/** True when the input carries Stage 2C additive binding fields. */
+function has2cBindingFields(input: EvidenceInput): boolean {
+	return (
+		input.attemptId !== undefined ||
+		input.epoch !== undefined ||
+		input.bindingHash !== undefined ||
+		input.logicalIdentity !== undefined ||
+		input.evidenceRef !== undefined
+	);
+}
 
 function hashPayload(payload: Omit<EvidenceReceipt, "hash">): string {
 	return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
 }
 
+function constantTimeHexEqual(a: string, b: string): boolean {
+	if (!/^[0-9a-f]+$/i.test(a) || !/^[0-9a-f]+$/i.test(b) || a.length !== b.length) return false;
+	return timingSafeEqual(Buffer.from(a, "hex"), Buffer.from(b, "hex"));
+}
+
+/**
+ * Derive the exact binding hash a governed execution receipt MUST carry
+ * (binding-halves rule: actionId, correlationId, argumentHash, signature).
+ * The composition root (F) holds the identity secret; the verifier comparing
+ * the derived value against a receipt NEVER sees the secret (design §6.1).
+ */
+export function deriveEvidenceBindingHash(identitySecret: string, binding: ActionBinding): string {
+	return createHmac("sha256", identitySecret)
+		.update([binding.actionId, binding.correlationId, binding.argumentHash, binding.signature ?? ""].join("\n"))
+		.digest("hex");
+}
+
+export interface EvidencePairExpectation {
+	correlationId: string;
+	attemptId: string;
+	epoch?: number;
+	/** Derived from the identity secret by the CALLER; the secret is not stored here. */
+	bindingHash: string;
+}
+
+export interface EvidencePairResult {
+	ok: boolean;
+	mismatches: string[];
+}
+
+/**
+ * EXACT pair verifier (AT-19): a v2 governed-execution receipt matches the
+ * attempt identity it claims — correlationId, attemptId, epoch, and binding
+ * hash compared in constant time. Any mismatch names the field, never the
+ * secret. v1 receipts cannot satisfy a pair check (no binding fields).
+ */
+export function verifyEvidencePair(receipt: EvidenceReceipt, expected: EvidencePairExpectation): EvidencePairResult {
+	const mismatches: string[] = [];
+	if (receipt.version !== EVIDENCE_VERSION_2C) mismatches.push("version:not-v2");
+	if (receipt.correlationId !== expected.correlationId) mismatches.push("correlationId");
+	if (receipt.attemptId !== expected.attemptId) mismatches.push("attemptId");
+	if (expected.epoch !== undefined && receipt.epoch !== expected.epoch) mismatches.push("epoch");
+	if (!receipt.bindingHash || !constantTimeHexEqual(receipt.bindingHash, expected.bindingHash)) mismatches.push("bindingHash");
+	return { ok: mismatches.length === 0, mismatches };
+}
+
+export interface EvidenceLogStats {
+	valid: boolean;
+	records: number;
+	brokenAt?: number;
+	quarantinedLines: number;
+	lastQuarantine?: { path: string; reason: string };
+	quarantineBlocked: boolean;
+	quarantineAcknowledgedAt?: string;
+}
+
+/**
+ * Hardened evidence log (Stage 2C item E): journal-domain lock around every
+ * load/append, chain-head re-read under that lock (no stale in-memory head),
+ * durable single-line append with fsync, torn-tail quarantine (a crash-
+ * truncated LAST line is moved to <path>.quarantined-<ts>; a malformed or
+ * out-of-sequence line MID-file is tampering: escalate, never rewrite),
+ * additive v2 binding fields, and the exact pair verifier above.
+ */
 export class GitMaatEvidenceLog {
-	private loaded = false;
 	private records: EvidenceReceipt[] = [];
+	private quarantinedLines = 0;
+	private lastQuarantine?: { path: string; reason: string };
+	private quarantineCounter = 0;
+	private quarantineBlocked = false;
+	private quarantineAcknowledgedAt?: string;
 
 	constructor(private readonly path: string) {}
 
-	async append(input: EvidenceInput): Promise<EvidenceReceipt> {
-		await this.ensureLoaded();
-		const previous = this.records.at(-1);
-		const payload: Omit<EvidenceReceipt, "hash"> = {
-			version: EVIDENCE_VERSION,
-			sequence: this.records.length + 1,
-			timestamp: new Date().toISOString(),
-			...input,
-			previousHash: previous?.hash ?? GENESIS_HASH,
-		};
-		const receipt: EvidenceReceipt = { ...payload, hash: hashPayload(payload) };
-		await mkdir(dirname(this.path), { recursive: true });
-		await appendFile(this.path, JSON.stringify(receipt) + "\n", "utf8");
-		this.records.push(receipt);
-		return receipt;
-	}
-
-	async verify(): Promise<EvidenceVerification> {
-		await this.ensureLoaded();
-		let previousHash = GENESIS_HASH;
-		for (const [index, record] of this.records.entries()) {
-			const { hash, ...payload } = record;
-			if (payload.previousHash !== previousHash || hashPayload(payload) !== hash) {
-				return { valid: false, records: this.records.length, brokenAt: index + 1 };
-			}
-			previousHash = hash;
-		}
-		return { valid: true, records: this.records.length };
-	}
-
-	async all(): Promise<EvidenceReceipt[]> {
-		await this.ensureLoaded();
-		return [...this.records];
-	}
-
-	private async ensureLoaded(): Promise<void> {
-		if (this.loaded) return;
-		this.loaded = true;
+	/** Durable single-line append: open "a", write, fsync, close, dir fsync (ARJ discipline). */
+	private async appendLineDurable(line: string): Promise<void> {
+		const handle = await nodeJournalIO.open(this.path, "a");
 		try {
-			const content = await readFile(this.path, "utf8");
-			this.records = content
-				.split("\n")
-				.filter((line) => line.trim().length > 0)
-				.map((line) => JSON.parse(line) as EvidenceReceipt);
+			await writeAll(handle, Buffer.from(`${line}\n`, "utf8"));
+			await handle.sync();
+		} finally {
+			await handle.close();
+		}
+		await nodeJournalIO.syncDirectory(dirname(this.path));
+	}
+
+	/** Durable whole-file rewrite for quarantine only: unlink + wx-create + fsync + dir fsync. */
+	private async rewriteDurable(path: string, content: string): Promise<void> {
+		try {
+			await nodeJournalIO.unlink(path);
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 		}
+		const handle = await nodeJournalIO.open(path, "wx");
+		try {
+			if (content.length > 0) await writeAll(handle, Buffer.from(content, "utf8"));
+			await handle.sync();
+		} finally {
+			await handle.close();
+		}
+		await nodeJournalIO.syncDirectory(dirname(path));
+	}
+
+	/** Journal-domain lock over the evidence file (same lock discipline as ARJ/EOJ). */
+	private domain(): FileLockDomain {
+		return {
+			io: nodeJournalIO,
+			path: this.path,
+			now: () => new Date(),
+			lockTimeoutMs: 5_000,
+			lockRetryMs: 10,
+		};
+	}
+
+	async append(input: EvidenceInput): Promise<EvidenceReceipt> {
+		return withFileLock(this.domain(), async () => {
+			await this.reloadUnderLock();
+			if (this.quarantineBlocked && !this.quarantineAcknowledgedAt) {
+				// CL-11/D12: broken evidence is never silently healed. Appends stay
+				// refused until an owner/reconciler acknowledges the quarantine.
+				throw new Error(
+					`evidence log quarantined (torn tail at ${this.lastQuarantine?.path ?? "unknown"}); appends refused until acknowledged`,
+				);
+			}
+			const previous = this.records.at(-1);
+			const version = has2cBindingFields(input) ? EVIDENCE_VERSION_2C : EVIDENCE_VERSION;
+			if (version === EVIDENCE_VERSION_2C && (!input.attemptId || !input.bindingHash)) {
+				throw new Error("evidence log tampering: a v2 receipt requires attemptId and bindingHash together");
+			}
+			const payload: Omit<EvidenceReceipt, "hash"> = {
+				version,
+				sequence: (previous?.sequence ?? 0) + 1,
+				timestamp: new Date().toISOString(),
+				...input,
+				previousHash: previous?.hash ?? GENESIS_HASH,
+			};
+			const receipt: EvidenceReceipt = { ...payload, hash: hashPayload(payload) };
+			await mkdir(dirname(this.path), { recursive: true });
+			// Durable single-line append: open+write+fsync+close, then re-verify the chain.
+			await this.appendLineDurable(JSON.stringify(receipt));
+			this.records.push(receipt);
+			const checked = this.verifyChain(this.records);
+			if (!checked.valid) {
+				throw new Error(`evidence log tampering: chain invalid immediately after append at record ${checked.brokenAt}`);
+			}
+			return receipt;
+		});
+	}
+
+	/** CL-11/D12 operator action: acknowledge a quarantine and reopen appends. */
+	async acknowledgeQuarantine(input: { actorId: string; note: string }): Promise<EvidenceLogStats> {
+		if (!input.actorId || !input.note) {
+			throw new Error("evidence quarantine acknowledgment requires actorId and note");
+		}
+		return withFileLock(this.domain(), async () => {
+			await this.reloadUnderLock();
+			if (!this.quarantineBlocked) return this.statsLocked();
+			this.quarantineAcknowledgedAt = new Date().toISOString();
+			this.quarantineBlocked = false;
+			return this.statsLocked();
+		});
+	}
+
+	private statsLocked(): EvidenceLogStats {
+		const checked = this.verifyChain(this.records);
+		return {
+			valid: checked.valid,
+			records: this.records.length,
+			brokenAt: checked.brokenAt,
+			quarantinedLines: this.quarantinedLines,
+			lastQuarantine: this.lastQuarantine,
+			quarantineBlocked: this.quarantineBlocked,
+			quarantineAcknowledgedAt: this.quarantineAcknowledgedAt,
+		};
+	}
+
+	async verify(): Promise<EvidenceVerification> {
+		return withFileLock(this.domain(), async () => {
+			await this.reloadUnderLock();
+			const checked = this.verifyChain(this.records);
+			return { valid: checked.valid, records: this.records.length, brokenAt: checked.brokenAt };
+		});
+	}
+
+	async stats(): Promise<EvidenceLogStats> {
+		return withFileLock(this.domain(), async () => {
+			await this.reloadUnderLock();
+			const checked = this.verifyChain(this.records);
+			return {
+				valid: checked.valid,
+				records: this.records.length,
+				brokenAt: checked.brokenAt,
+				quarantinedLines: this.quarantinedLines,
+				lastQuarantine: this.lastQuarantine,
+				quarantineBlocked: this.quarantineBlocked,
+				quarantineAcknowledgedAt: this.quarantineAcknowledgedAt,
+			};
+		});
+	}
+
+	async all(): Promise<EvidenceReceipt[]> {
+		return withFileLock(this.domain(), async () => {
+			await this.reloadUnderLock();
+			return [...this.records];
+		});
+	}
+
+	private verifyChain(records: readonly EvidenceReceipt[]): { valid: boolean; brokenAt?: number } {
+		let previousHash = GENESIS_HASH;
+		for (const [index, record] of records.entries()) {
+			if (record.sequence !== index + 1) return { valid: false, brokenAt: index + 1 };
+			const { hash, ...payload } = record;
+			if (payload.previousHash !== previousHash || hashPayload(payload) !== hash) {
+				return { valid: false, brokenAt: index + 1 };
+			}
+			previousHash = hash;
+		}
+		return { valid: true };
+	}
+
+	/**
+	 * Load under the journal lock with chain-head validation:
+	 *  - mid-file malformed JSON or out-of-sequence line => TAMPERING: throw,
+	 *    the file is left exactly as found (rewrite is never a cover-up);
+	 *  - malformed/truncated FINAL line => torn tail from a crash: move the
+	 *    bytes to <path>.quarantined-<ts> and rewrite the valid head durably;
+	 *  - broken hash chain => invalid: recorded, never silently repaired.
+	 */
+	private async reloadUnderLock(): Promise<void> {
+		let content: string;
+		try {
+			content = await nodeJournalIO.readFile(this.path);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+				this.records = [];
+				return;
+			}
+			throw error;
+		}
+		const rawLines = content.split("\n").filter((line) => line.trim().length > 0);
+		const records: EvidenceReceipt[] = [];
+		for (let index = 0; index < rawLines.length; index += 1) {
+			const isLast = index === rawLines.length - 1;
+			let parsed: EvidenceReceipt;
+			try {
+				parsed = JSON.parse(rawLines[index]) as EvidenceReceipt;
+			} catch {
+				if (isLast) {
+					await this.quarantineTail(rawLines, index, "torn_tail:malformed_final_line");
+					return this.reloadUnderLock();
+				}
+				throw new Error(`evidence log tampering: malformed line at ${index + 1}; escalate (middle content is never rewritten)`);
+			}
+			if (parsed.sequence !== index + 1) {
+				if (isLast) {
+					await this.quarantineTail(rawLines, index, `torn_tail:out_of_sequence_final_line(${parsed.sequence})`);
+					return this.reloadUnderLock();
+				}
+				throw new Error(`evidence log tampering: out-of-sequence record at ${index + 1}; escalate`);
+			}
+			records.push(parsed);
+		}
+		const checked = this.verifyChain(records);
+		if (!checked.valid) {
+			// A hash-chain break at the LAST record may be a torn re-write of the tail;
+			// anywhere earlier is tampering and is reported, never repaired.
+			this.records = records;
+			return;
+		}
+		this.records = records;
+	}
+
+	private async quarantineTail(rawLines: readonly string[], badIndex: number, reason: string): Promise<void> {
+		// Design 9.4: quarantine remainder to <path>.corrupt-<n>; appends stay refused
+		// until an owner/reconciler acknowledges (CL-11). Counter is re-derived from disk.
+		for (let n = this.quarantineCounter + 1; ; n += 1) {
+			try {
+				await nodeJournalIO.stat(`${this.path}.corrupt-${n}`);
+			} catch {
+				this.quarantineCounter = n;
+				break;
+			}
+		}
+		const quarantinePath = `${this.path}.corrupt-${this.quarantineCounter}`;
+		const kept = rawLines.slice(0, badIndex);
+		const quarantineHandle = await nodeJournalIO.open(quarantinePath, "wx");
+		try {
+			await writeAll(quarantineHandle, Buffer.from(`${rawLines.slice(badIndex).join("\n")}\n`, "utf8"));
+			await quarantineHandle.sync();
+		} finally {
+			await quarantineHandle.close();
+		}
+		await nodeJournalIO.syncDirectory(dirname(quarantinePath));
+		await this.rewriteDurable(this.path, kept.length > 0 ? `${kept.join("\n")}\n` : "");
+		this.quarantinedLines += rawLines.length - badIndex;
+		this.lastQuarantine = { path: quarantinePath, reason };
+		this.quarantineBlocked = true;
+		this.quarantineAcknowledgedAt = undefined;
 	}
 }
 

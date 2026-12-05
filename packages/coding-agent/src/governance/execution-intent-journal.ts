@@ -14,16 +14,17 @@
  * Limitation: this is application-level evidence durability, not tamper
  * resistance, OS containment, broker release authority, or proof of execution.
  */
-import { createHash, randomUUID } from "node:crypto";
-import {
-	mkdir as mkdirFs,
-	open as openFile,
-	readFile as readFileFs,
-	stat as statFs,
-	truncate as truncateFs,
-	unlink as unlinkFs,
-} from "node:fs/promises";
 import { dirname, resolve } from "node:path";
+import {
+	withFileLock as acquireSharedFileLock,
+	type JournalFileHandle,
+	type JournalIO,
+	JournalLockError,
+	nodeJournalIO,
+	sha256Canonical,
+	withPathLock,
+	writeAll,
+} from "./journal-lock.js";
 
 export const EXECUTION_INTENT_SCHEMA_VERSION = "maat.execution-intent.v1" as const;
 export const EXECUTION_INTENT_GENESIS_HASH = "0".repeat(64);
@@ -141,63 +142,9 @@ export interface ExecutionIntentReleaseStore {
 	claimRelease(expectation: ReleaseClaimExpectation): Promise<ReleaseClaimResult>;
 }
 
-export interface JournalFileHandle {
-	write(data: Uint8Array): Promise<{ bytesWritten: number }>;
-	sync(): Promise<void>;
-	close(): Promise<void>;
-}
+export type { JournalFileHandle, JournalIO } from "./journal-lock.js";
 
-export interface JournalIO {
-	mkdir(path: string): Promise<void>;
-	open(path: string, flags: "a" | "r" | "wx"): Promise<JournalFileHandle>;
-	readFile(path: string): Promise<string>;
-	stat(path: string): Promise<{ size: number; mtimeMs: number }>;
-	truncate(path: string, length: number): Promise<void>;
-	unlink(path: string): Promise<void>;
-	syncDirectory(path: string): Promise<void>;
-}
-
-export const nodeExecutionIntentIO: JournalIO = {
-	async mkdir(path) {
-		await mkdirFs(path, { recursive: true });
-	},
-	async open(path, flags) {
-		const handle = await openFile(path, flags);
-		return {
-			async write(data) {
-				const result = await handle.write(data);
-				return { bytesWritten: result.bytesWritten };
-			},
-			async sync() {
-				await handle.sync();
-			},
-			async close() {
-				await handle.close();
-			},
-		};
-	},
-	async readFile(path) {
-		return await readFileFs(path, "utf8");
-	},
-	async stat(path) {
-		const result = await statFs(path);
-		return { size: result.size, mtimeMs: result.mtimeMs };
-	},
-	async truncate(path, length) {
-		await truncateFs(path, length);
-	},
-	async unlink(path) {
-		await unlinkFs(path);
-	},
-	async syncDirectory(path) {
-		const handle = await openFile(path, "r");
-		try {
-			await handle.sync();
-		} finally {
-			await handle.close();
-		}
-	},
-};
+export const nodeExecutionIntentIO: JournalIO = nodeJournalIO;
 
 export class ExecutionIntentJournalError extends Error {
 	constructor(
@@ -233,64 +180,8 @@ interface Snapshot {
 	verification: VerificationResult;
 }
 
-const locks = new Map<string, Promise<void>>();
-
-async function processStartTime(pid: number): Promise<string | null> {
-	if (!Number.isInteger(pid) || pid <= 0) return null;
-	try {
-		const stat = await readFileFs("/proc/" + pid + "/stat", "utf8");
-		const endOfCommand = stat.lastIndexOf(")");
-		if (endOfCommand < 0) return null;
-		const fields = stat.slice(endOfCommand + 2).split(" ");
-		return fields[19] ?? null;
-	} catch {
-		return null;
-	}
-}
-
-async function processIsAlive(pid: number): Promise<boolean> {
-	if (!Number.isInteger(pid) || pid <= 0) return false;
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (error) {
-		return (error as NodeJS.ErrnoException).code === "EPERM";
-	}
-}
-
-async function withPathLock<T>(path: string, operation: () => Promise<T>): Promise<T> {
-	const previous = locks.get(path) ?? Promise.resolve();
-	let release!: () => void;
-	const gate = new Promise<void>((resolveGate) => {
-		release = resolveGate;
-	});
-	const queued = previous.then(() => gate);
-	locks.set(path, queued);
-	await previous;
-	try {
-		return await operation();
-	} finally {
-		release();
-		if (locks.get(path) === queued) locks.delete(path);
-	}
-}
-
-function canonicalJson(value: unknown): string {
-	if (value === null || typeof value !== "object") return JSON.stringify(value);
-	if (Array.isArray(value)) return "[" + value.map(canonicalJson).join(",") + "]";
-	const record = value as Record<string, unknown>;
-	return (
-		"{" +
-		Object.keys(record)
-			.sort()
-			.map((key) => JSON.stringify(key) + ":" + canonicalJson(record[key]))
-			.join(",") +
-		"}"
-	);
-}
-
 function recordHash(record: Omit<ExecutionIntentRecord, "hash">): string {
-	return createHash("sha256").update(canonicalJson(record)).digest("hex");
+	return sha256Canonical(record);
 }
 
 function isNonEmptyString(value: unknown): value is string {
@@ -317,7 +208,7 @@ function validateIntent(intent: ExecutionIntent): void {
 	];
 	for (const [field, value] of required) {
 		if (!isNonEmptyString(value)) {
-			throw new ExecutionIntentJournalError("missing_field", "Execution intent field is missing: " + field);
+			throw new ExecutionIntentJournalError("missing_field", `Execution intent field is missing: ${field}`);
 		}
 	}
 	if (Number.isNaN(Date.parse(intent.timestamp))) {
@@ -357,7 +248,7 @@ function validateRecord(
 		"timestamp",
 	] as const) {
 		if (!isNonEmptyString(candidate[field])) {
-			return { condition: "missing_field", message: "Journal record is missing " + field };
+			return { condition: "missing_field", message: `Journal record is missing ${field}` };
 		}
 	}
 	if (!Number.isInteger(candidate.sequence) || candidate.sequence !== expectedSequence) {
@@ -375,7 +266,7 @@ function validateRecord(
 		return { condition: "broken_chain", message: "Journal record hash does not match its content" };
 	}
 	if (seen.has(typed.intentId)) {
-		return { condition: "duplicate_intent_id", message: "Duplicate intent ID: " + typed.intentId };
+		return { condition: "duplicate_intent_id", message: `Duplicate intent ID: ${typed.intentId}` };
 	}
 	if (Number.isNaN(Date.parse(typed.timestamp))) {
 		return { condition: "missing_field", message: "Journal record timestamp is invalid" };
@@ -524,7 +415,7 @@ export class FileExecutionIntentJournal
 		this.recoverIncompleteTail = options.recoverIncompleteTail ?? true;
 		this.lockTimeoutMs = options.lockTimeoutMs ?? 5_000;
 		this.lockRetryMs = options.lockRetryMs ?? 10;
-		this.commitMarkerPath = this.path + ".commit-markers";
+		this.commitMarkerPath = `${this.path}.commit-markers`;
 	}
 
 	async append(intent: ExecutionIntent): Promise<DurableIntentAcknowledgment> {
@@ -544,7 +435,7 @@ export class FileExecutionIntentJournal
 					);
 				}
 				if (snapshot.records.some((record) => record.intentId === intent.intentId)) {
-					throw new ExecutionIntentJournalError("duplicate_intent", "Duplicate intent ID: " + intent.intentId);
+					throw new ExecutionIntentJournalError("duplicate_intent", `Duplicate intent ID: ${intent.intentId}`);
 				}
 				const sequence = snapshot.records.length + 1;
 				const previousHash = snapshot.records.at(-1)?.hash ?? EXECUTION_INTENT_GENESIS_HASH;
@@ -554,7 +445,7 @@ export class FileExecutionIntentJournal
 					previousHash,
 				};
 				const record: ExecutionIntentRecord = { ...unsigned, hash: recordHash(unsigned) };
-				const line = JSON.stringify(record) + "\n";
+				const line = `${JSON.stringify(record)}\n`;
 				const bytes = Buffer.from(line, "utf8");
 				const sizeBefore = await this.fileSize();
 				let handle: JournalFileHandle | undefined;
@@ -626,8 +517,7 @@ export class FileExecutionIntentJournal
 					lastValidSequence: 0,
 					lastHash: EXECUTION_INTENT_GENESIS_HASH,
 					condition: "read_error",
-					message:
-						"Recovery coordination unavailable: " + (error instanceof Error ? error.message : String(error)),
+					message: `Recovery coordination unavailable: ${error instanceof Error ? error.message : String(error)}`,
 					storageDurability: "not-provable-from-record",
 				},
 				action: "quarantined",
@@ -637,7 +527,7 @@ export class FileExecutionIntentJournal
 	}
 
 	private async appendCommitMarker(record: ExecutionIntentRecord): Promise<void> {
-		const transactionId = record.intentId + ":" + record.hash;
+		const transactionId = `${record.intentId}:${record.hash}`;
 		const base = { transactionId, intentId: record.intentId, sequence: record.sequence, hash: record.hash };
 		await this.appendMarkerLine({ ...base, phase: "begin" });
 		await this.appendMarkerLine({ ...base, phase: "marker" });
@@ -654,7 +544,7 @@ export class FileExecutionIntentJournal
 		let handle: JournalFileHandle | undefined;
 		try {
 			handle = await this.io.open(this.commitMarkerPath, "a");
-			await writeAll(handle, Buffer.from(JSON.stringify(entry) + "\n", "utf8"));
+			await writeAll(handle, Buffer.from(`${JSON.stringify(entry)}\n`, "utf8"));
 			await handle.sync();
 			await handle.close();
 			handle = undefined;
@@ -841,7 +731,7 @@ export class FileExecutionIntentJournal
 						reason: "No complete durable commit-marker transaction; release denied",
 					};
 				}
-				const claimPath = this.path + ".release-claims";
+				const claimPath = `${this.path}.release-claims`;
 				let existing = "";
 				try {
 					existing = await this.io.readFile(claimPath);
@@ -884,7 +774,7 @@ export class FileExecutionIntentJournal
 					handle = await this.io.open(claimPath, "a");
 					await writeAll(
 						handle,
-						Buffer.from(JSON.stringify({ ...expected, claimedAt: this.now().toISOString() }) + "\n", "utf8"),
+						Buffer.from(`${JSON.stringify({ ...expected, claimedAt: this.now().toISOString() })}\n`, "utf8"),
 					);
 					await handle.sync();
 					await handle.close();
@@ -950,134 +840,25 @@ export class FileExecutionIntentJournal
 	}
 
 	private async withFileLock<T>(operation: () => Promise<T>): Promise<T> {
-		const lockPath = this.path + ".lock";
-		const deadline = Date.now() + this.lockTimeoutMs;
-		let acquired = false;
-		let lockToken: string | undefined;
-		while (Date.now() <= deadline) {
-			try {
-				const handle = await this.io.open(lockPath, "wx");
-				try {
-					const startTime = await processStartTime(process.pid);
-					if (!startTime) {
-						throw new Error("Cannot establish process ownership start time");
-					}
-					lockToken = randomUUID();
-					await handle.write(
-						Buffer.from(
-							JSON.stringify({
-								pid: process.pid,
-								processStartTime: startTime,
-								token: lockToken,
-								acquiredAt: this.now().toISOString(),
-							}),
-							"utf8",
-						),
-					);
-					await handle.sync();
-				} finally {
-					await handle.close();
-				}
-				await this.io.syncDirectory(dirname(this.path));
-				acquired = true;
-				break;
-			} catch (error) {
-				if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
-					throw new ExecutionIntentJournalError(
-						"lock_failure",
-						error instanceof Error ? error.message : String(error),
-						"DEFINITELY_UNCOMMITTED",
-					);
-				}
-				if (await this.removeStaleLock(lockPath)) continue;
-				await new Promise((resolveDelay) => setTimeout(resolveDelay, this.lockRetryMs));
-			}
-		}
-		if (!acquired) {
-			throw new ExecutionIntentJournalError("lock_timeout", "Timed out acquiring execution-intent journal lock");
-		}
 		try {
-			return await operation();
-		} finally {
-			try {
-				const raw = await this.io.readFile(lockPath);
-				const owner = JSON.parse(raw) as {
-					pid?: number;
-					processStartTime?: string;
-					token?: string;
-				};
-				if (owner.pid === process.pid && owner.token === lockToken) {
-					await this.io.unlink(lockPath);
-					await this.io.syncDirectory(dirname(this.path));
-				}
-			} catch {
-				// A release that cannot prove ownership is not forced.
-			}
-		}
-	}
-
-	private async removeStaleLock(lockPath: string): Promise<boolean> {
-		const recoveryPath = lockPath + ".recovery";
-		let guard: JournalFileHandle | undefined;
-		try {
-			guard = await this.io.open(recoveryPath, "wx");
-			await guard.write(
-				Buffer.from(
-					JSON.stringify({
-						pid: process.pid,
-						token: randomUUID(),
-						acquiredAt: this.now().toISOString(),
-					}),
-					"utf8",
-				),
+			return await acquireSharedFileLock(
+				{
+					io: this.io,
+					path: this.path,
+					now: this.now,
+					lockTimeoutMs: this.lockTimeoutMs,
+					lockRetryMs: this.lockRetryMs,
+				},
+				operation,
 			);
-			await guard.sync();
-		} catch {
-			if (guard) {
-				try {
-					await guard.close();
-				} catch {
-					// Recovery guard remains fail-closed.
+		} catch (error) {
+			if (error instanceof JournalLockError) {
+				if (error.kind === "lock_failure") {
+					throw new ExecutionIntentJournalError("lock_failure", error.message, "DEFINITELY_UNCOMMITTED");
 				}
+				throw new ExecutionIntentJournalError("lock_timeout", "Timed out acquiring execution-intent journal lock");
 			}
-			return false;
-		}
-		try {
-			const raw = await this.io.readFile(lockPath);
-			const owner = JSON.parse(raw) as {
-				pid?: number;
-				processStartTime?: string;
-			};
-			if (typeof owner.pid !== "number") return false;
-			const actualStartTime = await processStartTime(owner.pid);
-			if (actualStartTime) {
-				if (!owner.processStartTime) return false;
-				if (owner.processStartTime === actualStartTime) return false;
-				// The PID was reused by a different process; the recorded owner is gone.
-			} else if (await processIsAlive(owner.pid)) {
-				return false;
-			}
-			if (!owner.processStartTime) return false;
-			await this.io.unlink(lockPath);
-			await this.io.syncDirectory(dirname(this.path));
-			return true;
-		} catch {
-			// Unreadable or malformed ownership evidence is never removed by timeout.
-			return false;
-		} finally {
-			if (guard) {
-				try {
-					await guard.close();
-				} catch {
-					// Recovery guard remains fail-closed.
-				}
-				try {
-					await this.io.unlink(recoveryPath);
-					await this.io.syncDirectory(dirname(this.path));
-				} catch {
-					// Recovery guard remains fail-closed.
-				}
-			}
+			throw error;
 		}
 	}
 
@@ -1110,14 +891,5 @@ export class FileExecutionIntentJournal
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
 			throw error;
 		}
-	}
-}
-
-async function writeAll(handle: JournalFileHandle, bytes: Uint8Array): Promise<void> {
-	let offset = 0;
-	while (offset < bytes.length) {
-		const result = await handle.write(bytes.subarray(offset));
-		if (result.bytesWritten <= 0) throw new Error("Durable journal write made no progress");
-		offset += result.bytesWritten;
 	}
 }

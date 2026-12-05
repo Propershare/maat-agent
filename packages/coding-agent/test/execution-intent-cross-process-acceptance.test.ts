@@ -19,7 +19,8 @@
 // not kernel-level containment.
 
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statfsSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { afterAll, describe, expect, test } from "vitest";
 import { FileExecutionIntentJournal } from "../src/governance/execution-intent-journal.js";
@@ -31,7 +32,27 @@ const packageRoot = resolve(import.meta.dirname, "..");
 const tsx = resolve(packageRoot, "..", "..", "node_modules", ".bin", "tsx");
 const executorFixture = resolve(packageRoot, "test", "fixtures", "execution-intent-claim-executor.ts");
 const collapseFixture = resolve(packageRoot, "test", "fixtures", "execution-intent-durability-collapse.ts");
-const baseDir = resolve(packageRoot, "scratch", "stage2b-runtime");
+
+// STORAGE CORRECTION (owner ruling D3): runtime-state artifacts MUST NOT live on
+// the source repository's filesystem — that tree is the exFAT stash mount
+// (Windows D:\clawd), which silently ignores chmod (mode stays 0o777) and gives
+// no real fsync durability. Place every cross-process artifact under an ext4
+// temporary directory instead, and assert the filesystem at run time.
+const EXT4_MAGIC = 0xef53; // statfs f_type for ext2/3/4.
+
+function assertExt4(path: string): void {
+	const stats = statfsSync(path);
+	// statfsSync returns f_type as a bigint; normalize for comparison.
+	const type = Number(stats.type);
+	if (type !== EXT4_MAGIC) {
+		throw new Error(
+			`refusing to place authoritative runtime state on non-ext4 fs at ${path} (f_type=0x${type.toString(16)}); ` +
+				"owner ruling D3 requires a verified POSIX filesystem",
+		);
+	}
+}
+
+const baseDir = resolve(tmpdir(), `stage2b-runtime-${process.pid}`);
 const xprocDir = resolve(baseDir, `xproc-${process.pid}`);
 const durfailDir = resolve(baseDir, `durfail-${process.pid}`);
 
@@ -150,6 +171,7 @@ describe("execution intent cross-process acceptance", () => {
 		const effectPath = resolve(xprocDir, "effect.txt");
 		const gatePath = resolve(xprocDir, "gate");
 		mkdirSync(gatePath, { recursive: true });
+		assertExt4(xprocDir);
 
 		const commonArgs = [
 			"--journal",
@@ -245,6 +267,7 @@ describe("execution intent cross-process acceptance", () => {
 		const effectPath = resolve(durfailDir, "effect.txt");
 		const gatePath = resolve(durfailDir, "gate");
 		mkdirSync(gatePath, { recursive: true });
+		assertExt4(durfailDir);
 
 		// Process 1: commit with final marker sync failure + rollback failure.
 		const collapse = await runFixture(collapseFixture, ["--journal", journalPath, "--action-id", "act-durfail-zero"]);
