@@ -289,9 +289,12 @@ describe("Stage 2C uncertain-acknowledgment proof (AT-26 / I-1 pre-execution gat
 	): Stage2CExecuteDescriptor {
 		return {
 			binding: bindingFor(fields.actionId, fields.actorId, fields.argumentHash),
-			// Hardest safety case: an impure, non-idempotent effect. Even this
-			// class of effect must never touch the handler on an unconfirmed ack.
-			effectClass: "impure",
+			// GE-12: in-process completion is only valid for a PURE (no external
+			// consequence) effect. This AT-26 fixture proves the ACK gate, which is
+			// effect-class-agnostic (it runs BEFORE any effect); the impure-exception
+			// path is covered by AT-02 / GE-12-10 / GE-13. The local file effect is
+			// declared in-process and the test asserts the side effect directly on disk.
+			effectClass: "pure",
 			idempotent: false,
 			operation: identity.operation,
 			resource: identity.resource,
@@ -304,6 +307,11 @@ describe("Stage 2C uncertain-acknowledgment proof (AT-26 / I-1 pre-execution gat
 				toolName: identity.operation,
 				policyVersion: "policy:stage2c-uncertain-ack",
 			},
+			// GE-12: this AT-26 ack-gate fixture runs a LOCAL in-process file effect
+			// whose side effect the test asserts directly on disk. Declaring
+			// inProcess keeps the ack/fence mechanics under test while honestly
+			// recording completion (the runtime does not claim external verification).
+			effectVerification: { intendedConsequence: "stage2c ack-gate in-process file effect", inProcess: true },
 		};
 	}
 

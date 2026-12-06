@@ -64,11 +64,16 @@ export type EojKind = "attempt_started" | "attempt_succeeded" | "attempt_failed"
 export type EojEffectClass = "pure" | "impure";
 export const EOJ_EFFECT_CLASSES = new Set<EojEffectClass>(["pure", "impure"]);
 
-export type EojUncertainReason = "abandoned_lease" | "impure_exception" | "release_unacked_timeout";
+export type EojUncertainReason =
+	| "abandoned_lease"
+	| "impure_exception"
+	| "release_unacked_timeout"
+	| "external_effect_unverified";
 export const EOJ_UNCERTAIN_REASONS = new Set<EojUncertainReason>([
 	"abandoned_lease",
 	"impure_exception",
 	"release_unacked_timeout",
+	"external_effect_unverified",
 ]);
 
 export interface EojRecord {

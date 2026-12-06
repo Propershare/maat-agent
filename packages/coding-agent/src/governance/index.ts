@@ -94,8 +94,26 @@ export interface EvidenceInput {
 	resource: string;
 	toolName: string;
 	decision: "allow" | "deny";
-	outcome: "authorized" | "denied" | "executed" | "failed";
+	/**
+	 * Execution evidence outcomes (GE-12 remediation). The legacy values
+	 * (authorized/denied/executed/failed) are retained for old receipts, but a
+	 * governed execution MUST NOT claim `executed` on handler return alone:
+	 *   - authorized        : pre-effect policy authorization (unchanged)
+	 *   - effect_invoked    : handler returned/completed (NOT external success)
+	 *   - effect_verified   : an INDEPENDENT oracle observed the intended consequence
+	 *   - effect_unverified : handler completed but the external effect was NOT verified
+	 *   - denied/failed/executed : legacy (old receipts keep verifying)
+	 */
+	outcome: "authorized" | "denied" | "executed" | "failed" | "effect_invoked" | "effect_verified" | "effect_unverified";
 	reason: string;
+	/**
+	 * Verification basis for an effect receipt (GE-12 remediation): how the
+	 * runtime established (or failed to establish) the external effect.
+	 * e.g. "independent_oracle" | "in_process_declared" | "no_verification_supplied".
+	 */
+	verification?: string;
+	/** The intended consequence this receipt is bound to (effect-specific contract). */
+	intendedConsequence?: string;
 	actionId?: string;
 	correlationId?: string;
 	policyVersion?: string;

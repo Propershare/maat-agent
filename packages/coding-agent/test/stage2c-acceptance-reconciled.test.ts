@@ -126,6 +126,7 @@ function descriptorFor(attemptId: string, effectClass: "pure" | "impure", resour
 		resource,
 		attemptId,
 		evidence: { actorRing: "outer-ring", action: "fixture.write", resource, toolName: "fixture-tool" },
+		effectVerification: { intendedConsequence: "fixture in-process effect", inProcess: true },
 	};
 }
 

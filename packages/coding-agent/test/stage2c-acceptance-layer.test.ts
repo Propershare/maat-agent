@@ -161,6 +161,7 @@ describe("Stage 2C governed execution layer acceptance", () => {
 				toolName: identity.operation,
 				policyVersion: "policy:stage2c-layer",
 			},
+			effectVerification: { intendedConsequence: "stage2c layer in-process lifecycle effect", inProcess: true },
 		};
 	}
 
@@ -214,9 +215,15 @@ describe("Stage 2C governed execution layer acceptance", () => {
 	}
 
 	function evidencePair(path: string, attemptId: string): Record<string, unknown>[] {
+		// GE-12: the completion receipt is now effect_invoked/effect_verified (an
+		// honest completion/verification record), never the legacy "executed".
 		return journalRecords(path).filter(
 			(record) =>
-				record.attemptId === attemptId && (record.outcome === "authorized" || record.outcome === "executed"),
+				record.attemptId === attemptId &&
+				(record.outcome === "authorized" ||
+					record.outcome === "executed" ||
+					record.outcome === "effect_invoked" ||
+					record.outcome === "effect_verified"),
 		);
 	}
 

@@ -149,6 +149,7 @@ describe("Stage 2C lease + duplicate-suppression acceptance", () => {
 				toolName: identity.operation,
 				policyVersion: "policy:stage2c-lease",
 			},
+			effectVerification: { intendedConsequence: "stage2c lease in-process lifecycle effect", inProcess: true },
 		};
 	}
 
@@ -204,7 +205,11 @@ describe("Stage 2C lease + duplicate-suppression acceptance", () => {
 	function evidencePair(path: string, attemptId: string): Record<string, unknown>[] {
 		return journalRecords(path).filter(
 			(record) =>
-				record.attemptId === attemptId && (record.outcome === "authorized" || record.outcome === "executed"),
+				record.attemptId === attemptId &&
+				(record.outcome === "authorized" ||
+					record.outcome === "executed" ||
+					record.outcome === "effect_invoked" ||
+					record.outcome === "effect_verified"),
 		);
 	}
 

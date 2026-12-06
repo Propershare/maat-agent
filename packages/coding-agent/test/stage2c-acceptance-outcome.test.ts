@@ -328,6 +328,9 @@ describe("stage2c governed outcome acceptance", () => {
 					resource: IDENTITY.resource,
 					toolName: "write-file",
 				},
+				// GE-12: this AT-14 fixture exercises the in-process claim-pin contract;
+				// the effect is a pure in-process computation (declared, recorded).
+				effectVerification: { intendedConsequence: "at14 in-process effect", inProcess: true },
 			}) as never;
 		const safeExecute = (layer: Stage2CGovernedExecutionLayer, attemptId: string): Promise<Record<string, unknown>> =>
 			layer

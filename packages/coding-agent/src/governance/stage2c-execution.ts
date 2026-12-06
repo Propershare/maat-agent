@@ -50,6 +50,49 @@ export interface Stage2CExecuteDescriptor {
 	 * supplies them here; the layer refuses to invent them.
 	 */
 	evidence: Stage2CEvidenceIdentity;
+	/**
+	 * GE-12 remediation — effect-specific evidence contract. Binds the intended
+	 * consequence to the authorized action/attempt/provenance and establishes how
+	 * (if at all) the external effect is verified. WITHOUT this contract a handler
+	 * return is recorded only as `effect_invoked` (completion) and the attempt
+	 * closes UNCERTAIN — never a success claim.
+	 */
+	effectVerification?: EffectEvidenceContract;
+}
+
+/** Result of an independent effect oracle observing external state. */
+export interface EffectVerificationOutcome {
+	/** true ONLY when the intended consequence is objectively observed. */
+	verified: boolean;
+	/** Facts the oracle actually observed (recorded verbatim; never trusted as truth). */
+	observed?: Record<string, unknown>;
+	/** Human/system detail for audit. */
+	detail?: string;
+}
+
+/**
+ * Effect-specific evidence contract (GE-12). Distinguishes, for a governed
+ * effect, the five states a handler return can NOT collapse together:
+ *   handler invoked → handler completed → observed external effect →
+ *   independently verified external success → unknown external outcome.
+ */
+export interface EffectEvidenceContract {
+	/** What MUST hold after a successful effect (binds the intended consequence). */
+	intendedConsequence: string;
+	/**
+	 * Independent oracle supplied by the COMPOSITION ROOT (never the handler). It
+	 * observes external state to establish whether the intended consequence holds.
+	 * Return verified:true ONLY on objective observation. If omitted, external
+	 * success cannot be established and the attempt closes uncertain.
+	 */
+	verify?: () => Promise<EffectVerificationOutcome> | EffectVerificationOutcome;
+	/**
+	 * Explicit declaration that this effect has NO external consequence (pure,
+	 * in-process computation). A handler return then legitimately completes the
+	 * computation — recorded honestly as `in_process_declared`, NOT as an
+	 * externally verified success. Must be explicit; never inferred from effectClass.
+	 */
+	inProcess?: boolean;
 }
 
 export interface Stage2CEvidenceIdentity {
@@ -299,21 +342,93 @@ export class Stage2CGovernedExecutionLayer {
 
 			const result = await operation();
 
-			const complete = await evidence.append({
+			// 5b. Handler COMPLETED (returned without throwing). A return is NOT
+			// external success (GE-12 remediation). Record only the facts actually
+			// established, and resolve the five-state distinction:
+			//   handler invoked → handler completed → observed external effect →
+			//   independently verified external success → unknown external outcome.
+			const contract = descriptor.effectVerification;
+			const consequenceFields = contract ? { intendedConsequence: contract.intendedConsequence } : {};
+			// AUTHORITY (GE-12): an in-process declaration is valid ONLY for a PURE
+			// (no external consequence) effect. A CONSEQUENTIAL (impure) operation may
+			// NOT bypass verification via `inProcess` — such a declaration is refused,
+			// and the attempt closes UNCERTAIN unless an independent oracle verifies it.
+			const inProcessValid = !!contract?.inProcess && descriptor.effectClass === "pure";
+			// Always record the ONE unconditional fact a return establishes: the
+			// handler COMPLETED. Never "executed"/external success.
+			const invoked = await evidence.append({
 				...evidenceIdentity,
 				decision: "allow",
-				outcome: "executed",
-				reason: "stage2c_effect_executed",
+				outcome: "effect_invoked",
+				reason: "stage2c_handler_completed",
+				verification: inProcessValid
+					? "in_process_declared"
+					: contract?.inProcess
+						? "in_process_refused_impure"
+						: "pending",
+				...consequenceFields,
 				...pairFields,
 			});
-			if (complete?.hash) receipts.push(complete);
-			const pair = [authorize, complete];
+			if (invoked?.hash) receipts.push(invoked);
 
-			// 6. success requires the claim pin + evidence pair (I-9/AT-09). AT-26 can
-			// no longer arise at this gate: an unconfirmed ack is denied by the
-			// pre-execution gate BEFORE the handler runs (I-1, owner ruling 2026-11-28).
-			// A missing claim pin here means the ack append itself failed after the
-			// gate passed; the attempt is closed uncertain and may never claim success.
+			let verified = false;
+			let basis = "no_verification_supplied";
+			let completionReceipt: EvidenceReceipt = invoked;
+			if (inProcessValid) {
+				// Explicit, recorded declaration: pure in-process computation, no
+				// external consequence. Completion IS the result; NOT external success.
+				verified = true;
+				basis = "in_process_declared";
+			} else if (contract?.verify) {
+				// Independent oracle (composition-root supplied) observes external state.
+				let oracle: EffectVerificationOutcome | undefined;
+				try {
+					oracle = await contract.verify();
+				} catch {
+					oracle = undefined;
+				}
+				if (oracle?.verified) {
+					verified = true;
+					basis = "independent_oracle";
+					completionReceipt = await evidence.append({
+						...evidenceIdentity,
+						decision: "allow",
+						outcome: "effect_verified",
+						reason: "stage2c_effect_independently_verified",
+						verification: basis,
+						...consequenceFields,
+						...pairFields,
+					});
+				} else {
+					basis = oracle ? "independent_oracle_negative" : "oracle_error";
+					completionReceipt = await evidence.append({
+						...evidenceIdentity,
+						decision: "deny",
+						outcome: "effect_unverified",
+						reason: `stage2c_effect_unverified:${basis}`,
+						verification: basis,
+						...consequenceFields,
+						...pairFields,
+					});
+				}
+			} else {
+				// No usable verification: either no contract, or an inProcess
+				// declaration REFUSED because the effect is consequential (impure).
+				// The external outcome CANNOT be established → uncertain.
+				basis = contract?.inProcess ? "in_process_refused_impure" : "no_verification_supplied";
+				completionReceipt = await evidence.append({
+					...evidenceIdentity,
+					decision: "deny",
+					outcome: "effect_unverified",
+					reason: `stage2c_effect_unverified:${basis}`,
+					verification: basis,
+					...pairFields,
+				});
+			}
+			if (completionReceipt !== invoked && completionReceipt?.hash) receipts.push(completionReceipt);
+
+			// 6. claim pin (unchanged ordering): an attempt without a Stage 2B claim
+			// line may never close as success; close uncertain (release_unacked_timeout).
 			const claimLineHash = this.claimPins.get(`${logicalIdentity}:${attemptId}`) ?? "";
 			if (!claimLineHash) {
 				clearInterval(extendTimer);
@@ -342,10 +457,48 @@ export class Stage2CGovernedExecutionLayer {
 					logicalIdentity,
 					attemptId,
 					epoch,
-					evidencePair: pair,
+					evidencePair: receipts,
 					result,
 				};
 			}
+
+			// 6b. No external success without independent verification (GE-12). If the
+			// effect was neither independently verified nor explicitly in-process, the
+			// external outcome is UNKNOWN: close UNCERTAIN — never claim success, never
+			// auto-retry (reconciliation is a separate actor; I-5/I-11).
+			if (!verified) {
+				clearInterval(extendTimer);
+				const uncertain = await eoj.appendAttemptUncertain({
+					logicalIdentity,
+					attemptId,
+					epoch,
+					reasonCode: "external_effect_unverified",
+					releaseId: descriptor.releaseId,
+					bindingReference,
+				});
+				await this.projectOutcome(
+					arj,
+					logicalIdentity,
+					uncertain,
+					"attempt_uncertain",
+					attemptId,
+					epoch,
+					descriptor,
+				);
+				await arj.releaseLease({ logicalIdentity, attemptId, epoch, leaseTokenHash });
+				return {
+					ok: false,
+					denied: false,
+					reason: "external_effect_unverified",
+					logicalIdentity,
+					attemptId,
+					epoch,
+					evidencePair: receipts,
+					result,
+				};
+			}
+
+			const pair = [authorize, completionReceipt as EvidenceReceipt];
 
 			const succeeded = await eoj.appendAttemptSucceeded({
 				logicalIdentity,
