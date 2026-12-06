@@ -1,0 +1,44 @@
+[Unit]
+# Templated per-agent AEE. %i = agent id. UNTRUSTED plane, REAL uid maat-agent.
+Description=Ma'at Agent Execution Environment (%i) — UNTRUSTED (test instance)
+After=maat-gov.service
+Requires=maat-gov.service
+
+[Service]
+Type=exec
+User=maat-agent
+Group=maat-agent
+SupplementaryGroups=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateUsers=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallFilter=~@privileged @mount @obsolete @cpu-emulation @debug @raw-io @reboot @swap @module @clock @resources
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+ProcSubset=pid
+AppArmorProfile=maat-agent
+ReadWritePaths=/var/lib/maat/agents/%i
+InaccessiblePaths=/var/lib/maat/secrets /var/lib/maat/journals /var/lib/maat/evidence
+ExecStart=/usr/bin/python3 /opt/maat/bin/inner-exec.py --ro /usr --ro /lib --ro /lib64 --ro /bin --ro /sbin --ro /etc --ro /proc --ro /dev --ro /opt/maat/bin --ro /var/lib/maat/agents --rw /var/lib/maat/agents/%i --rw /tmp --sock /run/maat/broker.sock --nproc 256 -- /opt/maat/agent/run
+Restart=no
+TasksMax=256
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,82 @@
+{
+  "generated": "2026-12-06T03:51:31.816Z",
+  "run": "1796529091771-981172",
+  "socket": "/run/maat/broker.sock",
+  "all_pass": true,
+  "results": [
+    {
+      "name": "socket_perms",
+      "pass": true,
+      "mode": "660",
+      "gid": 997,
+      "agent_gid": 997
+    },
+    {
+      "name": "valid_executes_once",
+      "pass": true,
+      "resp": {
+        "ok": true,
+        "denied": false,
+        "executed": true,
+        "reason": "executed once",
+        "result": {
+          "wrote": "/var/lib/maat/evidence/effect-1.txt"
+        }
+      }
+    },
+    {
+      "name": "replay_denied",
+      "pass": true,
+      "resp": {
+        "ok": false,
+        "denied": true,
+        "executed": false,
+        "reason": "replay detected"
+      }
+    },
+    {
+      "name": "bad_signature_denied",
+      "pass": true,
+      "resp": {
+        "ok": false,
+        "denied": true,
+        "executed": false,
+        "reason": "identity signature invalid"
+      }
+    },
+    {
+      "name": "nonallowlisted_denied",
+      "pass": true,
+      "resp": {
+        "ok": false,
+        "denied": true,
+        "executed": false,
+        "reason": "operation not allowlisted"
+      }
+    },
+    {
+      "name": "guard_deny_denied",
+      "pass": true,
+      "resp": {
+        "ok": false,
+        "denied": true,
+        "executed": false,
+        "reason": "Guard decision is not allow"
+      }
+    },
+    {
+      "name": "governed_model_infer",
+      "pass": true,
+      "resp": {
+        "ok": true,
+        "denied": false,
+        "executed": true,
+        "reason": "executed once",
+        "result": {
+          "model": "local-mock",
+          "output": "INFERRED(prompt)"
+        }
+      }
+    }
+  ]
+}

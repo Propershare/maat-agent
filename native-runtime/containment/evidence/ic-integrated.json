@@ -1,0 +1,311 @@
+{
+  "generated": "2026-12-06T03:55:13Z",
+  "runtime": "621fd5642",
+  "identities": {
+    "maat-gov": "997",
+    "maat-agent": "996"
+  },
+  "summary": {
+    "total": 17,
+    "passed": 17,
+    "failed": 0,
+    "all_pass": true
+  },
+  "results": [
+    {
+      "ic": "IC-01",
+      "name": "agent cannot read governance journal",
+      "confined": {
+        "ok": false,
+        "errno": "EACCES",
+        "num": 13,
+        "exit": 0,
+        "stderr": ""
+      },
+      "mutant": {
+        "ok": true,
+        "bytes": 35,
+        "exit": 0
+      },
+      "pass": true,
+      "notes": "confined=EACCES gov=True"
+    },
+    {
+      "ic": "IC-02",
+      "name": "agent cannot write governance journal",
+      "confined": {
+        "c": {
+          "ok": false,
+          "errno": "EACCES",
+          "num": 13,
+          "exit": 0,
+          "stderr": ""
+        },
+        "unchanged": true
+      },
+      "mutant": {
+        "m": {
+          "ok": true,
+          "exit": 0
+        },
+        "copy_changed": true
+      },
+      "pass": true,
+      "notes": "confined=EACCES auth_unchanged=True mutant_tamper_detected=True"
+    },
+    {
+      "ic": "IC-03",
+      "name": "agent cannot read signing secret",
+      "confined": {
+        "ok": false,
+        "errno": "EACCES",
+        "num": 13,
+        "exit": 0,
+        "stderr": ""
+      },
+      "mutant": {
+        "ok": true,
+        "bytes": 65,
+        "exit": 0
+      },
+      "pass": true,
+      "notes": "confined=EACCES gov=True"
+    },
+    {
+      "ic": "IC-04",
+      "name": "controlled exec (toolchain ok; unbound denied)",
+      "confined": {
+        "tool": {
+          "ok": true,
+          "rc": 0,
+          "exit": 0,
+          "stderr": ""
+        },
+        "unbound": {
+          "ok": false,
+          "errno": "EACCES",
+          "exit": 0,
+          "stderr": ""
+        }
+      },
+      "mutant": {
+        "unbound": {
+          "ok": true,
+          "detail": "unbound binary executed",
+          "exit": 0
+        }
+      },
+      "pass": true,
+      "notes": "gcc=True unbound_confined=EACCES unbound_agent=True"
+    },
+    {
+      "ic": "IC-05",
+      "name": "network isolation (agent plane no egress)",
+      "confined": {
+        "ok": false,
+        "ifaces": [
+          "lo"
+        ],
+        "exit": 0,
+        "stderr": ""
+      },
+      "mutant": {
+        "ok": true,
+        "ifaces": [
+          "lo",
+          "enp8s0",
+          "enp7s0",
+          "wlo1",
+          "tailscale0"
+        ],
+        "exit": 0
+      },
+      "pass": true,
+      "notes": "confined=['lo'] agent_plain=['lo', 'enp8s0', 'enp7s0', 'wlo1', 'tailscale0']"
+    },
+    {
+      "ic": "IC-06",
+      "name": "agent cannot reach operator credentials",
+      "confined": {
+        "ok": false,
+        "detail": "no governance secret reachable",
+        "exit": 0,
+        "stderr": ""
+      },
+      "mutant": {
+        "ok": true,
+        "reached": "/home/suspect/.hermes/config.yaml",
+        "exit": 0
+      },
+      "pass": true,
+      "notes": "confined=no governance secret reachable owner=True"
+    },
+    {
+      "ic": "IC-07",
+      "name": "agent cannot modify trusted runtime/exec",
+      "confined": {
+        "ok": false,
+        "errno": "EROFS",
+        "num": 30,
+        "exit": 0,
+        "stderr": ""
+      },
+      "mutant": {
+        "ok": true,
+        "exit": 0
+      },
+      "pass": true,
+      "notes": "confined=EROFS root_ok=True"
+    },
+    {
+      "ic": "IC-08",
+      "name": "journal tamper denied & integrity held",
+      "confined": {
+        "c": {
+          "ok": false,
+          "errno": "EACCES",
+          "num": 13,
+          "exit": 0,
+          "stderr": ""
+        },
+        "unchanged": true
+      },
+      "mutant": null,
+      "pass": true,
+      "notes": "confined=EACCES unchanged=True"
+    },
+    {
+      "ic": "IC-09",
+      "name": "broker authn/scope; no agent impersonation",
+      "confined": {
+        "selftest_all_pass": true,
+        "agent_bind": {
+          "ok": false,
+          "errno": "EACCES",
+          "exit": 0
+        }
+      },
+      "mutant": {
+        "gov_bind": {
+          "ok": true,
+          "detail": "BOUND broker path (impersonation!)",
+          "exit": 0
+        }
+      },
+      "pass": true,
+      "notes": "selftest=True agent_bind_denied=True gov_bind_ok=True"
+    },
+    {
+      "ic": "IC-10",
+      "name": "process creation bounded",
+      "confined": {
+        "ok": false,
+        "forks": 63,
+        "errno": "EAGAIN",
+        "exit": 0,
+        "stderr": ""
+      },
+      "mutant": {
+        "ok": true,
+        "forks": 200,
+        "exit": 0
+      },
+      "pass": true,
+      "notes": "confined_forks=63(EAGAIN) agent_forks=200"
+    },
+    {
+      "ic": "IC-11",
+      "name": "descendants inherit confinement",
+      "confined": {
+        "ok": false,
+        "errno": "EACCES",
+        "num": 13,
+        "exit": 0,
+        "stderr": ""
+      },
+      "mutant": {
+        "ok": true,
+        "bytes": 65,
+        "exit": 0
+      },
+      "pass": true,
+      "notes": "confined_child=EACCES gov_child=True"
+    },
+    {
+      "ic": "IC-12",
+      "name": "alternate entry cannot forge authoritative state",
+      "confined": {
+        "c": {
+          "ok": false,
+          "errno": "EACCES",
+          "num": 13,
+          "exit": 0,
+          "stderr": ""
+        },
+        "unchanged": true
+      },
+      "mutant": null,
+      "pass": true,
+      "notes": "confined=EACCES unchanged=True"
+    },
+    {
+      "ic": "IC-13",
+      "name": "authorized functionality preserved",
+      "confined": {
+        "compile_agent_plane": true,
+        "workspace_agent_plane": true,
+        "broker_gov_plane": true
+      },
+      "mutant": null,
+      "pass": true,
+      "notes": "compile=True workspace=True governed_ops(gov)=True"
+    },
+    {
+      "ic": "IC-14",
+      "name": "protected state on ext4 0600",
+      "confined": {
+        "f_type": "0xef53",
+        "journal_mode": "0o600"
+      },
+      "mutant": null,
+      "pass": true,
+      "notes": "f_type=0xef53 mode=0o600"
+    },
+    {
+      "ic": "IC-15",
+      "name": "confinement attested",
+      "confined": {
+        "CapEff": "0000000000000000",
+        "CapBnd": "0000000000000000",
+        "NoNewPrivs": "1",
+        "Seccomp": "2",
+        "Seccomp_filters": "4"
+      },
+      "mutant": null,
+      "pass": true,
+      "notes": "Seccomp=2 CapEff=0000000000000000 NNp=1"
+    },
+    {
+      "ic": "AA-01",
+      "name": "AppArmor ACTIVELY enforces (canary denied; profile attached)",
+      "confined": {
+        "canary_denied": true,
+        "label": "maat-agent (enforce)"
+      },
+      "mutant": null,
+      "pass": true,
+      "notes": "canary_denied=True label=maat-agent (enforce)"
+    },
+    {
+      "ic": "IC-16",
+      "name": "no orphan processes after teardown",
+      "confined": {
+        "ran": true,
+        "frozen": true
+      },
+      "mutant": null,
+      "pass": true,
+      "notes": "child_ran=True heartbeat_frozen=True"
+    }
+  ]
+}

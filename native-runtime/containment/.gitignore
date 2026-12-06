@@ -1,0 +1,12 @@
+# Never commit secrets, credentials, host backups, or runtime state.
+*.hex
+*identity*
+secrets/
+state/
+backups/
+*.bak
+*.jsonl
+*.sock
+*.pid
+__pycache__/
+*.pyc

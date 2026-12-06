@@ -1,0 +1,21 @@
+{
+  "agent_id": "agent-001",
+  "ring": "outer-ring",
+  "identity": { "kind": "static", "user": "maat-agent-agent-001", "groups": [] },
+  "workspace": "/var/lib/maat/agents/agent-001",
+  "broker_socket": "/run/maat/broker.sock",
+  "governance_registration": {
+    "actor_id": "agent-001",
+    "token_ref": "/var/lib/maat/secrets/agents/agent-001.token",
+    "actions": ["echo", "model_infer", "net_fetch", "workspace_write"],
+    "net_allow": ["model.local", "registry.allowlisted.internal"],
+    "model_allow": ["local-mock"]
+  },
+  "containment": {
+    "systemd_unit": "maat-agent@agent-001.service",
+    "apparmor_profile": "maat-agent",
+    "bwrap": { "unshare_all": true, "cap_drop_all": true, "net": "isolated" },
+    "landlock": "ABI>=1", "seccomp": "denylist", "nproc": 256
+  },
+  "memory_plane": { "via": "gov" }
+}

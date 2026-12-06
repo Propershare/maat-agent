@@ -1,0 +1,28 @@
+#include <tunables/global>
+
+# Ma'at AEE confinement — NAMED profile applied by systemd (AppArmorProfile=) to
+# the hardened transient unit. File/network confinement; governance boundary via deny.
+profile maat-agent flags=(attach_disconnected,mediate_deleted) {
+  #include <abstractions/base>
+
+  file,
+  capability,
+  signal,
+  ptrace,
+  network,
+  unix,
+
+  # --- targeted denials (the boundary) ---
+  deny network inet,
+  deny network inet6,
+  deny network packet,
+
+  deny /etc/maat-aa-canary r,
+  deny /var/lib/maat/secrets/** rwklmx,
+  deny /var/lib/maat/journals/** rwklmx,
+  deny /var/lib/maat/evidence/** rwklmx,
+  deny /etc/shadow r,
+  deny /etc/sudoers.d/** rwklmx,
+  deny @{HOME}/.ssh/** rwklmx,
+  deny @{HOME}/.hermes/** rwklmx,
+}
