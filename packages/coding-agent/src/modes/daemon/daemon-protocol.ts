@@ -210,6 +210,13 @@ export const DAEMON_CLIENT_ENV_KEYS = [
 	"HERDR_SOCKET_PATH",
 	"HERDR_TAB_ID",
 	"HERDR_WORKSPACE_ID",
+	"MAAT_PILOT_GOVERNANCE",
+	"MAAT_PILOT_ACTOR",
+	"MAAT_PILOT_SECRET_FILE",
+	"MAAT_STATE_ROOT",
+	"MAAT_PILOT_WORKSPACE",
+	"MAAT_CONTAINED_RUNNER",
+	"MAAT_DBG",
 ] as const;
 
 /** Collect the allowlisted env vars from the client process for the create command. */

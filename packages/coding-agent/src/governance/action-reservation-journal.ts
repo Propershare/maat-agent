@@ -8,6 +8,7 @@ import {
 	nodeJournalIO,
 	processIsAlive,
 	processStartTime,
+	scanJournalLines,
 	sha256Canonical,
 	withFileLock,
 	writeAll,
@@ -350,6 +351,19 @@ interface JournalSnapshot {
 	records: ReservationRecord[];
 	verification: ReservationVerificationResult;
 	raw: string;
+	/**
+	 * Byte END OFFSET (exclusive, in-file) of every VALIDATED record line, index-aligned
+	 * with `records`. `recordEndOffsets.at(-1)` is the only lawful truncation target for a
+	 * torn-tail repair: ftruncate keeps the FIRST N bytes, so N must be the end of the last
+	 * committed record, not the length of a single record line (D2/D3).
+	 */
+	recordEndOffsets: number[];
+	/**
+	 * True when the file's unterminated trailing bytes parse AND hash-chain as the next
+	 * record. Such a tail lost only its 0x0A terminator: it is repaired by appending the
+	 * newline, never by deleting a valid record.
+	 */
+	unterminatedTailValid: boolean;
 }
 
 export class ActionReservationJournal {
@@ -404,6 +418,8 @@ export class ActionReservationJournal {
 				return {
 					raw: "",
 					records: [],
+					recordEndOffsets: [],
+					unterminatedTailValid: false,
 					verification: {
 						valid: true,
 						fileExists: false,
@@ -418,6 +434,8 @@ export class ActionReservationJournal {
 			return {
 				raw: "",
 				records: [],
+				recordEndOffsets: [],
+				unterminatedTailValid: false,
 				verification: {
 					valid: false,
 					fileExists: true,
@@ -432,21 +450,21 @@ export class ActionReservationJournal {
 			};
 		}
 
-		const lines = raw.split("\n");
-		let incompleteTail = false;
-		if (raw.length > 0 && !raw.endsWith("\n")) {
-			const tail = lines.pop() ?? "";
-			incompleteTail = tail.trim().length > 0;
-		}
+		const scan = scanJournalLines(raw);
 		const records: ReservationRecord[] = [];
+		const recordEndOffsets: number[] = [];
 		let previousHash = ACTION_RESERVATION_GENESIS_HASH;
 		let condition: ReservationVerificationCondition | undefined;
 		let message: string | undefined;
-		for (const line of lines) {
-			if (!line.trim()) continue;
+		for (const span of scan.spans) {
+			// The unterminated tail is not part of the durable chain: it is either torn
+			// bytes to remove or a complete record missing only its newline (checked
+			// separately below).
+			if (!span.terminated) break;
+			if (!span.line.trim()) continue;
 			let parsed: unknown;
 			try {
-				parsed = JSON.parse(line);
+				parsed = JSON.parse(span.line);
 			} catch {
 				condition = "corrupt_record";
 				message = "Reservation journal contains malformed JSON";
@@ -459,9 +477,22 @@ export class ActionReservationJournal {
 				break;
 			}
 			records.push(validated.record);
+			recordEndOffsets.push(span.endOffset);
 			previousHash = validated.record.hash;
 		}
-		if (!condition && incompleteTail) {
+		// A complete-but-unterminated record must never be deleted by recovery: prove it by
+		// parsing and hash-chaining the tail against the validated prefix.
+		let unterminatedTailValid = false;
+		if (!condition && scan.hasIncompleteTail) {
+			try {
+				const parsedTail: unknown = JSON.parse(scan.incompleteTail);
+				const validatedTail = this.validateReservationRecord(parsedTail, records.length + 1, previousHash);
+				unterminatedTailValid = validatedTail.record !== undefined;
+			} catch {
+				unterminatedTailValid = false;
+			}
+		}
+		if (!condition && scan.hasIncompleteTail) {
 			condition = "incomplete_tail";
 			message = "Reservation journal ends with an incomplete record";
 		}
@@ -469,6 +500,8 @@ export class ActionReservationJournal {
 		return {
 			raw,
 			records,
+			recordEndOffsets,
+			unterminatedTailValid,
 			verification: {
 				valid: condition === undefined,
 				fileExists: true,
@@ -826,11 +859,45 @@ export class ActionReservationJournal {
 		}
 	}
 
+	/**
+	 * Repair a PROVEN incomplete trailing record (D3: the ARJ carried the identical
+	 * truncation arithmetic as the EOJ copy).
+	 *
+	 * The caller has already proven the prefix is a valid hash chain: `condition ===
+	 * "incomplete_tail"` is only reached when every terminated line validated, so interior
+	 * corruption (which surfaces as `corrupt_record`/`broken_chain`) is never repaired here —
+	 * the append fails closed instead.
+	 *
+	 * The truncation target is the byte END OFFSET of the last VALIDATED record, accumulated
+	 * while scanning the file — NOT the byte length of one serialized record. `ftruncate`
+	 * keeps the FIRST N bytes, so the old arithmetic kept the journal's head and cut it
+	 * mid-record whenever >= 2 records existed, destroying committed reservation/lease
+	 * history and leaving a chain whose first line is neither genesis-linked nor sequence 1.
+	 */
 	private async recoverIncompleteTailRecord(snapshot: JournalSnapshot): Promise<void> {
-		const verified = snapshot.records.at(-1);
 		const size = await this.fileSize();
-		const targetSize = verified ? Buffer.byteLength(`${JSON.stringify(verified)}\n`, "utf8") : 0;
-		if (size !== targetSize) {
+		const targetSize = snapshot.recordEndOffsets.at(-1) ?? 0;
+		if (!Number.isInteger(targetSize) || targetSize < 0 || targetSize > size) {
+			// Never truncate to an offset that is not a proven in-file record boundary.
+			throw new ActionReservationJournalError(
+				"journal_unverifiable",
+				`Reservation journal tail repair refused: record boundary ${targetSize} is not inside the journal (size ${size})`,
+			);
+		}
+		if (snapshot.unterminatedTailValid) {
+			// The trailing bytes ARE a complete, hash-chained record that only lost its
+			// terminating newline. Repair the terminator instead of deleting valid history.
+			const handle = await this.io.open(this.path, "a");
+			try {
+				await writeAll(handle, Buffer.from("\n", "utf8"));
+				await handle.sync();
+			} finally {
+				await handle.close();
+			}
+			await this.io.syncDirectory(dirname(this.path));
+			return;
+		}
+		if (targetSize !== size) {
 			await this.io.truncate(this.path, targetSize);
 		}
 		await this.io.syncDirectory(dirname(this.path));

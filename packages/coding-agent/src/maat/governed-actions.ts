@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { BrokerRequest, BrokerResult } from "../governance/broker.js";
+import type { BrokerExecutionStatus, BrokerRequest, BrokerResult } from "../governance/broker.js";
 import type {
 	AuthorizedAction,
 	EvidenceReceipt,
@@ -33,6 +33,11 @@ export interface GovernedActionOutcome {
 	reason: string;
 	receipt?: EvidenceReceipt;
 	result?: unknown;
+	/**
+	 * Authoritative execution status when the composition root governed this
+	 * operation (pilot). Absent for plain broker paths; never derived from model text.
+	 */
+	executionStatus?: BrokerExecutionStatus;
 }
 
 /**
@@ -78,7 +83,7 @@ export class GovernedActionService {
 					actorId: request.actorId,
 					actorRing: authorized.policy.ring,
 					operation: request.toolName,
-					resource: request.resource ?? "tool:" + request.toolName,
+					resource: request.resource?.trim() ? request.resource : "tool:" + request.toolName,
 					argumentHash: request.security.argumentHash,
 					guardDecisionReference: authorized.guard.explanationId ?? "guard:" + request.security.actionId,
 					policyVersion: authorized.guard.policyVersion ?? "unversioned",
@@ -117,11 +122,24 @@ export class GovernedActionService {
 
 		if (!brokerResult.ok) {
 			const receipt = await this.recordBrokerDenial(request, authorized, brokerResult.reason);
-			return { ok: false, denied: brokerResult.denied, reason: brokerResult.reason, receipt };
+			return {
+				ok: false,
+				denied: brokerResult.denied,
+				reason: brokerResult.reason,
+				receipt,
+				...(brokerResult.executionStatus ? { executionStatus: brokerResult.executionStatus } : {}),
+			};
 		}
 
 		const receipt = await this.runtime.complete(authorized, brokerResult.result, false);
-		return { ok: true, denied: false, reason: brokerResult.reason, receipt, result: brokerResult.result };
+		return {
+			ok: true,
+			denied: false,
+			reason: brokerResult.reason,
+			receipt,
+			result: brokerResult.result,
+			...(brokerResult.executionStatus ? { executionStatus: brokerResult.executionStatus } : {}),
+		};
 	}
 
 	private toGovernedRequest(request: GovernedActionRequest): GovernedToolRequest {

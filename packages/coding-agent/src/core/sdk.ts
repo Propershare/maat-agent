@@ -234,7 +234,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 	const allowedToolNames = options.allowedToolNames ?? options.tools ?? (options.noTools === "all" ? [] : undefined);
 	const includeGoals = options.includeGoals ?? (options.tools !== undefined || options.noTools !== "all");
-	const initialActiveToolNames: string[] =
+	let initialActiveToolNames: string[] =
 		options.initialActiveToolNames ?? (options.tools ? [...options.tools] : options.noTools ? [] : ["ipython"]);
 
 	let agent: Agent;
@@ -344,6 +344,71 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		sessionManager.appendServiceTierChange(serviceTierPreference);
 	}
 
+	const { existsSync, readFileSync, appendFileSync } = await import("node:fs");
+	const { join: joinPath } = await import("node:path");
+	const govStateRoot = process.env.MAAT_STATE_ROOT ?? "/var/lib/maat";
+	// Constitutional authority: the requirement marker lives in a gov-owned protected path that
+	// the evaluated agent cannot create/remove/modify — NOT the agent-writable dir, NOT env.
+	const authoritativeRequired = existsSync("/etc/maat/governance-required");
+	let governanceComposition:
+		| { service: import("../maat/governed-actions.js").GovernedActionService; actorId: string; secret: string; authoritative?: boolean }
+		| undefined;
+	let governanceInitError: string | undefined;
+	if (process.env.MAAT_PILOT_GOVERNANCE === "1" || authoritativeRequired) {
+		try {
+			const { createPilotComposition } = await import("../maat/pilot-composition.js");
+			const { loadTrustedEffectIntents } = await import("../maat/effect-intents.js");
+			const secretPath = process.env.MAAT_PILOT_SECRET_FILE ?? joinPath(govStateRoot, "secrets/pilot-secret");
+			// Load signing credential from protected trusted-domain storage — never via env/model/logs.
+			const identitySecret = readFileSync(secretPath, "utf8").trim();
+			if (!identitySecret) throw new Error(`identity secret empty at ${secretPath}`);
+			// TRUST BOUNDARY: intended-consequence declarations come ONLY from a protected
+			// operator-owned file (default /etc/maat/effect-intents.json, override
+			// MAAT_EFFECT_INTENTS_FILE for tests) and the owner commitment from the contained
+			// principal `maat-agent`. Nothing the model emits — text, tool params, env, session
+			// state — can declare an effect. Absent/unreadable/malformed file => NO intents =>
+			// every consequential attempt closes effect_unverified (uncertainty preserved,
+			// never certified). See src/maat/effect-intents.ts for the operator provisioning
+			// (root-owned file) and rollback (`sudo rm /etc/maat/effect-intents.json`).
+			const trustedEffects = loadTrustedEffectIntents();
+			const pilot = createPilotComposition({
+				actorId: process.env.MAAT_PILOT_ACTOR ?? "pilot-agent",
+				identitySecret,
+				stateRoot: govStateRoot,
+				workspace: process.env.MAAT_PILOT_WORKSPACE ?? cwd,
+				containedRunner: process.env.MAAT_CONTAINED_RUNNER,
+				effectOwner: trustedEffects.effectOwner,
+				...(trustedEffects.loaded ? { effectIntents: trustedEffects.effectIntents } : {}),
+			});
+			governanceComposition = {
+				service: pilot.service,
+				actorId: pilot.actorId,
+				secret: pilot.identitySecret,
+				authoritative: true,
+			};
+			// Pilot exposes only the implemented governed execution + observation tools
+			// (bash, read). IPython stays in source but is not advertised to the
+			// authoritative pilot. `read` enters the same broker path, so the model can
+			// observe sources without bash stdout being withheld.
+			initialActiveToolNames = ["bash", "read"];
+		} catch (error) {
+			governanceInitError = error instanceof Error ? error.message : String(error);
+		}
+	}
+	if (authoritativeRequired && !governanceComposition) {
+		// Fail closed: record the initialization failure. AgentSession is told authoritative =>
+		// it exposes ZERO tools (no ungoverned capability). Never silently run ungoverned.
+		try {
+			appendFileSync(
+				joinPath(govStateRoot, "evidence", "governance-init-failure.jsonl"),
+				`${JSON.stringify({ at: new Date().toISOString(), reason: governanceInitError ?? "governance required but not initialized" })}\n`,
+			);
+		} catch {
+			/* best-effort record */
+		}
+	}
+	const authoritativeGovernance = authoritativeRequired;
+
 	const session = new AgentSession({
 		agent,
 		sessionManager,
@@ -357,6 +422,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		customTools: options.customTools,
 		modelRegistry,
 		mcpManager,
+		governanceComposition,
+		authoritativeGovernance,
 		initialActiveToolNames,
 		allowedToolNames,
 		includeGoals,

@@ -20,13 +20,21 @@
  * 'broken_chain' -> appends throw 'journal_unverifiable') was a product defect
  * in canonicalJson handling of undefined-valued keys and is FIXED. The
  * succeeded terminal walk below asserts the fixed behaviour end-to-end.
- * Remaining pinned gaps: AT-22 multi-record torn-tail mis-truncation, and
- * AT-05 closed_absent derivation with NO outcome_ref (resolve_evidence_
- * missing; no default terminal). Assertions encode OBSERVED, never weakened.
+ * PRODUCT NOTE (D2/D3 fix 2026-12-06): the multi-record torn-tail
+ * mis-truncation (truncate to the byte length of ONE record line instead of
+ * the byte end offset of the last VALIDATED record) is FIXED in BOTH journals
+ * (snapshot() now exposes recordEndOffsets[]/unterminatedTailValid). The
+ * AT-22 multi-record block was therefore corrected from the old pinned-buggy
+ * expectation to the REQUIRED invariant — a defect correction, never a
+ * weakening: append must succeed, no valid record may be lost, the torn bytes
+ * must be gone and the chain must stay valid.
+ * Remaining pinned gap: AT-05 closed_absent derivation with NO outcome_ref
+ * (resolve_evidence_missing; no default terminal). Assertions encode OBSERVED,
+ * never weakened.
  */
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -307,16 +315,20 @@ describe("Stage 2C journal integrity + lifecycle derivation (AT-22 / AT-05)", ()
 			rmSync(dirB, { recursive: true, force: true });
 		}
 
-		// GAP (pinned, NOT weakened): with >=2 verified records,
-		// recoverIncompleteTailRecord truncates to
-		// byteLength(JSON.stringify(lastVerifiedRecord)+"\n") — the byte length
-		// of ONE record line — instead of the file offset THROUGH that record.
-		// The re-snapshot is therefore still invalid and appendRecord refuses
-		// the append (and already-verified bytes are silently destroyed).
-		// REQUIRED by AT-22: recovery succeeds for any torn tail — only the
-		// torn bytes are removed and the next append links to the last
-		// verified hash. This block asserts the OBSERVED behaviour so the gap
-		// stays visible and flips red the moment the product is fixed.
+		// DEFECT CORRECTION (documented, not a weakened assertion). This block
+		// used to assert the OBSERVED buggy behaviour — append refused with
+		// journal_unverifiable and committed bytes mis-truncated — and was
+		// written to "flip red the moment the product is fixed". The product
+		// defect (D3): recoverIncompleteTailRecord truncated the file to
+		// byteLength(JSON.stringify(lastVerifiedRecord)+"\n") — the length of
+		// ONE record line — instead of the byte END OFFSET of the last
+		// VALIDATED record. ftruncate keeps the FIRST N bytes, so with >= 2
+		// records it kept the head of the journal, cut it mid-record, destroyed
+		// committed reservations and left a chain that could not be re-verified.
+		// The invariants asserted below are the REQUIRED ones from AT-22 and are
+		// strictly stronger than the old expectation: recovery must SUCCEED, no
+		// valid record may be lost, the torn bytes must be gone, the chain must
+		// be valid and the next append must link to the last verified hash.
 		const dirC = mkdtempSync(join(tmpdir(), "at22c-"));
 		try {
 			const arjPath = join(dirC, "arj.jsonl");
@@ -330,7 +342,7 @@ describe("Stage 2C journal integrity + lifecycle derivation (AT-22 / AT-05)", ()
 				attemptId,
 				identity: ident,
 			});
-			expect(rs0.appended, `AT-22 gap baseline reserve refused: ${JSON.stringify(rs0)}`).toBe(true);
+			expect(rs0.appended, `AT-22 multi-record baseline reserve refused: ${JSON.stringify(rs0)}`).toBe(true);
 			const tok = await currentLeaseOwnerToken();
 			const lease0 = await arj0.acquireLease({
 				logicalIdentity: lid,
@@ -340,33 +352,69 @@ describe("Stage 2C journal integrity + lifecycle derivation (AT-22 / AT-05)", ()
 				ownerProcessStartTimeMs: tok.processStartTimeMs,
 				leaseExpiryMs: Date.now() + 600000,
 			});
-			expect(lease0.appended, `AT-22 gap baseline lease refused: ${JSON.stringify(lease0)}`).toBe(true);
+			expect(lease0.appended, `AT-22 multi-record baseline lease refused: ${JSON.stringify(lease0)}`).toBe(true);
 			const preGap = await arj0.verify();
 			expect(
 				{ valid: preGap.valid, records: preGap.records },
-				"AT-22 gap baseline: 2 verified records, valid chain",
+				"AT-22 multi-record baseline: 2 verified records, valid chain",
 			).toEqual({ valid: true, records: 2 });
+			const preRecordHashes = jsonLines(arjPath).map((rec) => rec.hash);
+			const sizeBefore = statSync(arjPath).size;
 			appendFileSync(arjPath, TORN_FRAGMENT);
+			const sizeTorn = statSync(arjPath).size;
+			expect(sizeTorn - sizeBefore, "AT-22 multi-record: torn fragment is really on disk").toBe(
+				Buffer.byteLength(TORN_FRAGMENT, "utf8"),
+			);
 
 			const arj1 = new ActionReservationJournal({ path: arjPath, recoverIncompleteTail: true });
-			const afterIdent = identityFor("at22c-after");
-			let threw = false;
-			let condition = "";
-			try {
-				await arj1.reserve({
-					logicalIdentity: computeLogicalIdentity(afterIdent),
-					logicalActionId: "la-at22c-after",
-					attemptId: "attempt-at22c-after",
-					identity: afterIdent,
-				});
-			} catch (error) {
-				threw = true;
-				condition = String((error as { condition?: string }).condition ?? "");
-			}
+			const det = await arj1.verify();
 			expect(
-				{ threw, condition },
-				"AT-22 GAP multi-record: REQUIRED = torn tail recovered and append links to last verified hash; OBSERVED = append refused (journal_unverifiable) + verified bytes mis-truncated",
-			).toEqual({ threw: true, condition: "journal_unverifiable" });
+				{ valid: det.valid, condition: det.condition, records: det.records },
+				"AT-22 multi-record: torn tail detected, verified count excludes it",
+			).toEqual({ valid: false, condition: "incomplete_tail", records: 2 });
+
+			const afterIdent = identityFor("at22c-after");
+			const appended = await arj1.reserve({
+				logicalIdentity: computeLogicalIdentity(afterIdent),
+				logicalActionId: "la-at22c-after",
+				attemptId: "attempt-at22c-after",
+				identity: afterIdent,
+			});
+			expect(
+				appended.appended,
+				`AT-22 multi-record: recovery MUST admit the append (REQUIRED); got ${JSON.stringify(appended)}`,
+			).toBe(true);
+
+			// 2 -> 3 records: the torn tail is repaired, no verified record lost.
+			const post = await arj1.verify();
+			expect(
+				{ valid: post.valid, records: post.records },
+				"AT-22 multi-record: append succeeds, chain valid, records 2 -> 3",
+			).toEqual({ valid: true, records: 3 });
+
+			const postLines = jsonLines(arjPath);
+			expect(
+				postLines.map((rec) => rec.hash).slice(0, 2),
+				"AT-22 multi-record: the two committed records survive recovery byte-for-byte in order",
+			).toEqual(preRecordHashes);
+			expect(
+				postLines.at(-1)?.previousHash,
+				"AT-22 multi-record: next record links to the last verified hash",
+			).toBe(preGap.lastHash);
+			const onDisk = readFileSync(arjPath, "utf8");
+			expect(onDisk.endsWith("\n"), "AT-22 multi-record: recovered journal is fully terminated").toBe(true);
+			expect(
+				onDisk.includes(TORN_FRAGMENT),
+				"AT-22 multi-record: torn bytes removed from disk",
+			).toBe(false);
+			// Recovery truncates to the byte END OFFSET of the last validated
+			// record, i.e. exactly the pre-torn size before the new append.
+			const sizeAfter = statSync(arjPath).size;
+			const appendedBytes = Buffer.byteLength(`${onDisk.split("\n").at(-2)}\n`, "utf8");
+			expect(
+				sizeAfter,
+				`AT-22 multi-record: size = committed end offset (${sizeBefore}) + exactly one new record line, got ${sizeAfter}`,
+			).toBe(sizeBefore + appendedBytes);
 		} finally {
 			rmSync(dirC, { recursive: true, force: true });
 		}

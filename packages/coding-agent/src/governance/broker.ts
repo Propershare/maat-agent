@@ -24,12 +24,47 @@ export interface BrokerRequest {
 	releaseClaim: ReleaseClaimExpectation;
 }
 
+/**
+ * Authoritative execution status a Stage 2C composition root may attach to a
+ * broker result. Purely additive context for the caller: the broker's own
+ * ok/denied remain the release authority, and this object can only ever
+ * *weaken* a success claim, never strengthen one.
+ */
+export interface BrokerExecutionStatus {
+	/** effect_verified | effect_unverified | denied (pilot vocabulary). */
+	status: string;
+	/** Why the status holds (oracle basis / containment denial / gate). */
+	basis: string;
+	/** Raw governed reason, never a success claim by itself. */
+	reason: string;
+	attemptId?: string;
+	actionId?: string;
+	correlationId?: string;
+	toolName?: string;
+	/** Always false where supplied: model/handler text never certifies an effect. */
+	modelTextCertified?: boolean;
+}
+
 export interface BrokerResult {
 	ok: boolean;
 	denied: boolean;
 	executed: boolean;
 	reason: string;
 	result?: unknown;
+	/** Set only by a composition root that governs this operation through Stage 2C. */
+	executionStatus?: BrokerExecutionStatus;
+}
+
+/**
+ * Additive post-claim hooks for composition roots that wrap a broker release in
+ * the Stage 2C execution lifecycle. The hook runs AFTER the durable release
+ * claim is committed and BEFORE the effect handler is invoked, so a root can pin
+ * the committed claim line for its attempt without owning a second release path
+ * (the broker remains the only thing that claims a release). A throwing hook
+ * fails the release closed: no effect runs under an unpinned claim.
+ */
+export interface BrokerExecuteHooks {
+	onReleaseClaimed?: (release: ReleaseClaimResult) => void | Promise<void>;
 }
 
 export interface BrokerConfig extends SecurityConfig {
@@ -56,7 +91,11 @@ export interface BrokerConfig extends SecurityConfig {
 export class SideEffectBroker {
 	constructor(private readonly config: BrokerConfig) {}
 
-	async execute(request: BrokerRequest, operation: () => Promise<unknown> | unknown): Promise<BrokerResult> {
+	async execute(
+		request: BrokerRequest,
+		operation: () => Promise<unknown> | unknown,
+		hooks?: BrokerExecuteHooks,
+	): Promise<BrokerResult> {
 		if (request.guardDecision !== "allow") {
 			return { ok: false, denied: true, executed: false, reason: "Guard decision is not allow" };
 		}
@@ -118,6 +157,23 @@ export class SideEffectBroker {
 				executed: false,
 				reason: "release claim denied: " + (release.reason ?? "no verified durable execution intent claim"),
 			};
+		}
+		// The claim is durably committed. A composition root may now pin this
+		// exact claim line for its governed attempt. The hook runs strictly
+		// BEFORE the effect: if the pin cannot be established the release is
+		// denied and no handler runs (the intent stays burned; reconciliation,
+		// not a retry, owns the uncertain attempt).
+		if (hooks?.onReleaseClaimed) {
+			try {
+				await hooks.onReleaseClaimed(release);
+			} catch (error) {
+				return {
+					ok: false,
+					denied: true,
+					executed: false,
+					reason: "release claim pin unavailable: " + (error instanceof Error ? error.message : String(error)),
+				};
+			}
 		}
 		try {
 			const result = await operation();

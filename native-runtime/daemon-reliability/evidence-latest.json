@@ -1,0 +1,158 @@
+{
+  "generatedAt": "2026-12-06T21:49:28.983Z",
+  "platform": "linux x64",
+  "node": "v22.22.2",
+  "repoRoot": "/mnt/data_drive/hermes/workspace/maat-stash/stage2d/maat-agent-1c",
+  "pkgRoot": "/mnt/data_drive/hermes/workspace/maat-stash/stage2d/maat-agent-1c/packages/coding-agent",
+  "isolated": {
+    "home": "/home/suspect/.hermes/cache/scratch/maat-daemon-test-1420002-07946110",
+    "tmpdir": "/tmp",
+    "socketPath": "/home/suspect/.hermes/cache/scratch/maat-rel-1420002-07946110/daemon.sock",
+    "registryDir": "/home/suspect/.hermes/cache/scratch/maat-daemon-test-1420002-07946110/.prime/supervisor-owners"
+  },
+  "scenarios": [
+    {
+      "scenario": "3 sequential governed turns",
+      "startedAt": "2026-12-06T21:48:53.018Z",
+      "evidence": {
+        "turns": [
+          {
+            "turn": 1,
+            "supervisorPid": 1420017,
+            "generation": "9f049fc3-3cb6-420b-b4d4-67dde3c46051",
+            "activeSessionId": "27cd3acb0b79",
+            "workerPid": 1420040,
+            "bashOutput": "\"\"",
+            "ensureMs": 1165
+          },
+          {
+            "turn": 2,
+            "supervisorPid": 1420017,
+            "generation": "9f049fc3-3cb6-420b-b4d4-67dde3c46051",
+            "activeSessionId": "54c1e18dd0dc",
+            "workerPid": 1420066,
+            "bashOutput": "\"\"",
+            "ensureMs": 2
+          },
+          {
+            "turn": 3,
+            "supervisorPid": 1420017,
+            "generation": "9f049fc3-3cb6-420b-b4d4-67dde3c46051",
+            "activeSessionId": "ba68b1140b81",
+            "workerPid": 1420092,
+            "bashOutput": "\"\"",
+            "ensureMs": 2
+          }
+        ],
+        "socketPath": "/home/suspect/.hermes/cache/scratch/maat-rel-1420002-07946110/daemon.sock",
+        "liveOwners": [
+          1420017
+        ]
+      },
+      "status": "PASS",
+      "detail": "3/3 turns ok on daemon pid 1420017; no pkill/rm used"
+    },
+    {
+      "scenario": "SIGKILLed daemon auto-recovers with exactly one replacement",
+      "startedAt": "2026-12-06T21:48:57.438Z",
+      "evidence": {
+        "oldPid": 1420017,
+        "oldProcessStartId": "proc:54322740",
+        "staleSocketLeftBehind": true,
+        "staleLockLeftBehind": true,
+        "newPid": 1420125,
+        "newGeneration": "05c7ad46-86ce-4de0-8c31-1a33a9dfbeae",
+        "liveOwnerPids": [
+          1420125
+        ],
+        "bashOutput": "\"\""
+      },
+      "status": "PASS",
+      "detail": "killed pid 1420017; one replacement pid 1420125 now serves; no manual cleanup"
+    },
+    {
+      "scenario": "live-unresponsive holder terminated by verified pid only",
+      "startedAt": "2026-12-06T21:49:04.344Z",
+      "evidence": {
+        "wedgeClassification": "unresponsive",
+        "wedgePid": 1420168,
+        "wedgeProcessStartId": "proc:54323840",
+        "wedgeHadSocketLease": true,
+        "newPid": 1420193,
+        "liveOwnerPids": [
+          1420193
+        ],
+        "bystanderPid": 1420167,
+        "bystanderAlive": true
+      },
+      "status": "PASS",
+      "detail": "unresponsive pid 1420168 terminated; single replacement pid 1420193; bystander untouched"
+    },
+    {
+      "scenario": "healthy daemon + active session preserved",
+      "startedAt": "2026-12-06T21:49:12.767Z",
+      "evidence": {
+        "classification": "responsive",
+        "recoveryAction": "none",
+        "supervisorPid": 1420193,
+        "activeSessionId": "70b011db3e6e",
+        "workerPid": 1420245,
+        "daemonStillAlive": true,
+        "workerStillAlive": true,
+        "activeSessionListed": 1
+      },
+      "status": "PASS",
+      "detail": "healthy pid 1420193 + active session 70b011db3e6e untouched"
+    },
+    {
+      "scenario": "active-session holder preserved (never killed)",
+      "startedAt": "2026-12-06T21:49:13.846Z",
+      "evidence": {
+        "classification": "active-session",
+        "recoveryAction": "none",
+        "holderPid": 1420273,
+        "holderAlive": true,
+        "activeWorkerPid": 1420272
+      },
+      "status": "PASS",
+      "detail": "holder pid 1420273 with live attached session preserved"
+    },
+    {
+      "scenario": "clean restart serves a new daemon",
+      "startedAt": "2026-12-06T21:49:17.020Z",
+      "evidence": {
+        "oldPid": 1420355,
+        "newPid": 1420405,
+        "socketRemovedOnShutdown": true,
+        "liveOwnersAfterShutdown": 0,
+        "liveOwnerPids": [
+          1420405
+        ]
+      },
+      "status": "PASS",
+      "detail": "clean shutdown of pid 1420355; new daemon pid 1420405"
+    },
+    {
+      "scenario": "concurrent two-client startup yields one daemon",
+      "startedAt": "2026-12-06T21:49:26.621Z",
+      "evidence": {
+        "clientAPid": 1420462,
+        "clientBPid": 1420462,
+        "liveOwnerPids": [
+          1420462
+        ],
+        "bothTurnsServed": true
+      },
+      "status": "PASS",
+      "detail": "both clients served by pid 1420462; exactly one live owner"
+    }
+  ],
+  "finalDaemonPid": 1420462,
+  "leftovers": {
+    "socketPresent": false,
+    "lockPresent": false,
+    "registryEntries": []
+  },
+  "passed": 7,
+  "total": 7
+}

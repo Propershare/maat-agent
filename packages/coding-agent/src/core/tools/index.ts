@@ -27,6 +27,13 @@ export {
 	type IpythonToolOptions,
 } from "./ipython.js";
 export {
+	createReadTool,
+	createReadToolDefinition,
+	type ReadToolDetails,
+	type ReadToolInput,
+	type ReadToolOptions,
+} from "./read.js";
+export {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
 	formatSize,
@@ -40,17 +47,34 @@ export {
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { ToolDefinition } from "../extensions/types.js";
 import { createIpythonToolDefinition, type IpythonToolOptions } from "./ipython.js";
+import { type BashToolOptions, createBashToolDefinition } from "./bash.js";
+import { createReadToolDefinition, type ReadToolOptions } from "./read.js";
 
 export type Tool = AgentTool<any>;
 export type ToolDef = ToolDefinition<any, any>;
-export type ToolName = "ipython";
+export type ToolName = "ipython" | "bash" | "read";
 
 export interface ToolsOptions {
 	ipython?: IpythonToolOptions;
+	bash?: BashToolOptions;
+	/**
+	 * Include the governed observation tool. Only set this for sessions whose
+	 * tool execution is routed through the mandatory broker: an unwrapped `read`
+	 * would be an ungoverned privileged file read.
+	 */
+	read?: ReadToolOptions | false;
 }
 
-export function createAllToolDefinitions(cwd: string, options?: ToolsOptions): Record<ToolName, ToolDef> {
-	return {
+export function createAllToolDefinitions(
+	cwd: string,
+	options?: ToolsOptions,
+): Record<string, ToolDef> {
+	const definitions: Record<string, ToolDef> = {
 		ipython: createIpythonToolDefinition(cwd, options?.ipython),
+		bash: createBashToolDefinition(cwd, options?.bash),
 	};
+	if (options?.read !== undefined && options.read !== false) {
+		definitions.read = createReadToolDefinition(cwd, options.read);
+	}
+	return definitions;
 }

@@ -12,6 +12,11 @@ import { appendRotatingLog, expandTildePath, getClientErrorLogPath, getDaemonLog
 import { ORPHAN_PROCESS_JOURNAL_ENV } from "../core/orphan-process-journal.js";
 import { getProcessStartId, SESSION_LEASE_OWNER_ID_ENV, SESSION_LEASES_ENABLED_ENV } from "../core/session-lease.js";
 import { DaemonClient, type DaemonHello } from "../modes/daemon/daemon-client.js";
+import {
+	type DaemonHolderClassification,
+	isPreservedDaemonHolder,
+	recoverDaemonHolder,
+} from "../modes/daemon/daemon-holder-recovery.js";
 import { DAEMON_PROTOCOL_VERSION, DAEMON_SCHEMA_ID } from "../modes/daemon/daemon-protocol.js";
 import { getDaemonRuntimeIdentity } from "../modes/daemon/daemon-runtime-identity.js";
 import { isSessionSummaryBusy, type SessionSummary } from "../modes/daemon/daemon-session-list.js";
@@ -337,8 +342,63 @@ async function shutdownStaleDaemonIfNotBusy(socketPath: string): Promise<boolean
 	return shutdownDaemonAndWait(socketPath);
 }
 
+/**
+ * The daemon socket is held by something we must not touch: a daemon with an
+ * attached session, more than one live owner, or a listener with no durable
+ * owner record. Unlike a wedged daemon, none of these can be recovered safely,
+ * and none of them require `pkill` + `rm` — the message says what is running.
+ */
+export class DaemonHolderProtectedError extends Error {
+	constructor(
+		readonly socketPath: string,
+		readonly classification: DaemonHolderClassification,
+	) {
+		super(
+			`The Prime Agent daemon socket at ${socketPath} is held by a process that must not be replaced automatically: ` +
+				`${describeProtectedHolder(classification)}. No manual cleanup is required; ` +
+				`wait for the active work to finish and retry, or use \`${formatCurrentCliCommand(["agents"])}\` to inspect it.`,
+		);
+		this.name = "DaemonHolderProtectedError";
+	}
+}
+
+function describeProtectedHolder(classification: DaemonHolderClassification): string {
+	switch (classification.kind) {
+		case "active-session":
+			return (
+				`daemon supervisor pid ${classification.owner.pid} owns ${classification.workers.length} live session worker(s) ` +
+				`with an attached client`
+			);
+		case "ambiguous":
+			return `multiple live supervisors claim it (pids ${classification.owners.map((owner) => owner.pid).join(", ")})`;
+		case "unverified-holder":
+			return "a listener accepts connections but has no durable supervisor record";
+		default:
+			return "an unknown holder";
+	}
+}
+
+/**
+ * Classify the process holding the daemon socket and recover only what is
+ * provably stale. Dead holders get their stale socket unlinked under the socket
+ * lease; a live-but-unresponsive supervisor is terminated by its verified
+ * pid+processStartId. Healthy daemons, in-flight startups and daemons with
+ * active sessions are preserved.
+ */
+async function recoverDaemonSocketHolder(socketPath: string): Promise<void> {
+	const recovery = await recoverDaemonHolder(socketPath, { log: logDaemonLaunch });
+	if (isPreservedDaemonHolder(recovery.classification)) {
+		throw new DaemonHolderProtectedError(socketPath, recovery.classification);
+	}
+}
+
 async function ensureDaemonRunning(socketPath: string, spawnCwd?: string): Promise<void> {
-	const probe = await probeDaemonVersion(socketPath);
+	let probe = await probeDaemonVersion(socketPath);
+	if (probe.status === "current") {
+		return;
+	}
+	await recoverDaemonSocketHolder(socketPath);
+	probe = await probeDaemonVersion(socketPath);
 	if (probe.status === "current") {
 		return;
 	}

@@ -84,6 +84,7 @@ import {
 	UPDATE_RESTART_DRAIN_COMMANDS,
 } from "./daemon-protocol.js";
 import { getDaemonRuntimeIdentity } from "./daemon-runtime-identity.js";
+import { recoverDaemonHolder } from "./daemon-holder-recovery.js";
 import { matchesSessionIdSuffix } from "./daemon-session-id.js";
 import {
 	classifySessionRosterStatus,
@@ -673,7 +674,30 @@ export class DaemonSupervisor {
 		this.settingsManager = SettingsManager.create(process.cwd(), this.defaultSessionConfig.agentDir ?? agentDir);
 	}
 
+	/**
+	 * Before claiming the socket, classify whoever holds it and recover only what
+	 * is provably stale. This is what turns a wedged supervisor from a manual
+	 * `pkill` + `rm` into a self-healing startup: a dead holder's socket is
+	 * unlinked under the socket lease, and a live holder that accepts connections
+	 * but never greets is terminated by its durable pid+processStartId. Healthy
+	 * daemons, in-flight startups and daemons with active sessions are left alone
+	 * (ownership acquisition then reports the conflict as before).
+	 */
+	private async recoverStaleHolderBeforeStartup(): Promise<void> {
+		try {
+			const result = await recoverDaemonHolder(this.socketPath, { log: (message) => this.log(message) });
+			if (result.action !== "none") {
+				this.log(`Recovered stale daemon holder before startup: ${result.message}`);
+			}
+		} catch (error) {
+			// Recovery is best-effort: the normal startup path still surfaces the
+			// real conflict (lease or ownership) with an actionable error.
+			this.log(`Daemon holder recovery before startup failed: ${String(error)}`);
+		}
+	}
+
 	async start(): Promise<void> {
+		await this.recoverStaleHolderBeforeStartup();
 		try {
 			const agentDir = this.defaultSessionConfig.agentDir;
 			if (!agentDir) {

@@ -34,6 +34,8 @@ import {
 	resetApiProviders,
 	supportsFastMode,
 } from "@earendil-works/pi-ai";
+import { createBrokerAgentTool } from "../maat/broker-tool.js";
+import type { GovernedActionService } from "../maat/governed-actions.js";
 import { theme } from "../modes/interactive/theme/theme.js";
 import { stripFrontmatter } from "../utils/frontmatter.js";
 import { sleep } from "../utils/sleep.js";
@@ -390,6 +392,10 @@ export class CompactionSkippedError extends Error {}
 export class RefineSkippedError extends Error {}
 
 export interface AgentSessionConfig {
+	/** Authoritative governance composition installed before tools are exposed (Assignment 3). */
+	governanceComposition?: { service: import("../maat/governed-actions.js").GovernedActionService; actorId: string; secret: string; authoritative?: boolean };
+	/** When true, the session fails closed (zero tools) if governance is not installed (trusted config, not env). */
+	authoritativeGovernance?: boolean;
 	agent: Agent;
 	sessionManager: SessionManager;
 	settingsManager: SettingsManager;
@@ -1184,6 +1190,32 @@ export class AgentSession {
 	private _modelRegistry: ModelRegistry;
 
 	private _toolRegistry: Map<string, AgentTool> = new Map();
+	/** Optional mandatory governance gate evaluated before consequential tool execution (Assignment 2). */
+	public governanceGate?: import("../governance/governance-gate.js").GovernanceGate;
+	/** Governance composition root for broker-backed execution (Assignment 2/3). Installed once. */
+	private _governanceService?: { service: GovernedActionService; actorId: string; secret: string };
+	/** When true, the session fails closed if the governance composition root is absent. */
+	public authoritativeGovernance = false;
+	private _governanceLocked = false;
+	/**
+	 * Install the governance composition root once. Protects against unauthorized replacement or
+	 * removal: after install it is locked (cannot be swapped or cleared).
+	 */
+	public installGovernanceComposition(
+		cfg: { service: GovernedActionService; actorId: string; secret: string },
+		opts?: { authoritative?: boolean },
+	): void {
+		if (this._governanceLocked) throw new Error("governance composition root already installed and locked");
+		if (!cfg?.service || typeof cfg.service.execute !== "function") {
+			throw new Error("governance composition root requires a GovernedActionService");
+		}
+		if (!cfg.actorId?.trim() || !cfg.secret?.trim()) {
+			throw new Error("governance composition root requires actorId and secret");
+		}
+		this._governanceService = { service: cfg.service, actorId: cfg.actorId, secret: cfg.secret };
+		if (opts?.authoritative) this.authoritativeGovernance = true;
+		this._governanceLocked = true;
+	}
 	private _toolDefinitions: Map<string, ToolDefinitionEntry> = new Map();
 	private _toolPromptSnippets: Map<string, string> = new Map();
 	private _toolPromptGuidelines: Map<string, string[]> = new Map();
@@ -1232,6 +1264,17 @@ export class AgentSession {
 		this._cwd = config.cwd;
 		this._agentDir = config.agentDir;
 		this._modelRegistry = config.modelRegistry;
+		if (config.authoritativeGovernance) this.authoritativeGovernance = true;
+		if (config.governanceComposition) {
+			// Install authoritative governance BEFORE _buildRuntime exposes tools.
+			this._governanceService = {
+				service: config.governanceComposition.service,
+				actorId: config.governanceComposition.actorId,
+				secret: config.governanceComposition.secret,
+			};
+			if (config.governanceComposition.authoritative) this.authoritativeGovernance = true;
+			this._governanceLocked = true;
+		}
 		this._extensionRunnerRef = config.extensionRunnerRef;
 		this._initialActiveToolNames = config.initialActiveToolNames;
 		this._allowedToolNames = config.allowedToolNames ? new Set(config.allowedToolNames) : undefined;
@@ -1422,6 +1465,19 @@ export class AgentSession {
 	 */
 	private _installAgentToolHooks(): void {
 		this.agent.beforeToolCall = async ({ toolCall, args }) => {
+			// Mandatory governance gate (Assignment 2): evaluated before ANY tool executes, so it
+			// covers built-in, extension, subagent and daemon-worker paths uniformly (model-agnostic).
+			const gate = this.governanceGate;
+			if (gate && gate.isConsequential(toolCall.name)) {
+				const decision = await gate.authorize({
+					toolName: toolCall.name,
+					toolCallId: toolCall.id,
+					args: args as Record<string, unknown>,
+				});
+				if (!decision.allow) {
+					throw new Error(`Governance denied (${decision.reason ?? "denied"}): ${toolCall.name}`);
+				}
+			}
 			const runner = this._extensionRunner;
 			if (!runner.hasHandlers("tool_call")) {
 				return undefined;
@@ -8902,7 +8958,35 @@ export class AgentSession {
 		for (const tool of wrappedExtensionTools as AgentTool[]) {
 			toolRegistry.set(tool.name, tool);
 		}
-		this._toolRegistry = toolRegistry;
+		let dispatchedRegistry: Map<string, AgentTool> = toolRegistry;
+		const govSvc = this._governanceService;
+		if (govSvc) {
+			// Broker owns ALL tool execution. Read-only is NOT presumed safe by name and MUST NOT
+			// run as a direct handler with trusted privileges: every tool (read/ls/glob/grep
+			// included) enters the governed path with a scoped resource, so no direct handler
+			// executes and no ungoverned privileged read is possible.
+			const governed = new Map<string, AgentTool>();
+			for (const [name, tool] of toolRegistry) {
+				governed.set(
+					name,
+					createBrokerAgentTool({
+						service: govSvc.service,
+						actorId: govSvc.actorId,
+						secret: govSvc.secret,
+						name,
+						label: tool.label,
+						description: tool.description,
+						parameters: tool.parameters,
+						resource: `tool:${name}`,
+					}),
+				);
+			}
+			dispatchedRegistry = governed;
+		} else if (this.authoritativeGovernance) {
+			// Authoritative profile with no composition root: fail closed, expose no tools.
+			dispatchedRegistry = new Map();
+		}
+		this._toolRegistry = dispatchedRegistry;
 
 		const nextActiveToolNames = (
 			options?.activeToolNames ? [...options.activeToolNames] : [...previousActiveToolNames]
@@ -8971,6 +9055,11 @@ export class AgentSession {
 					onLateSentAgentMessage: (toolCallId, message) =>
 						this._recordLateIpythonSentAgentMessage(toolCallId, message),
 				},
+				// The observation tool only exists in a governed session, where EVERY
+				// registry tool is wrapped by createBrokerAgentTool below (no direct
+				// handler runs with trusted privileges). Exposing `read` gives the model
+				// observations (file/source contents) instead of leaving it blind.
+				...(this._governanceService ? { read: {} } : {}),
 			});
 		}
 

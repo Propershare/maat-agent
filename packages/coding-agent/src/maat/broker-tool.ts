@@ -1,7 +1,140 @@
 import { randomUUID } from "node:crypto";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
+import type { BrokerExecutionStatus } from "../governance/broker.js";
+import type { EvidenceReceipt } from "../governance/index.js";
 import { computeActionHash, signBinding } from "../governance/security.js";
-import type { GovernedActionService } from "./governed-actions.js";
+import type { GovernedActionOutcome, GovernedActionService } from "./governed-actions.js";
+
+/**
+ * Authoritative, structured outcome of one governed execution.
+ *
+ * These five states are the ONLY vocabulary the tool layer reports. They are
+ * derived from the governed path (Stage 2C status/basis, broker denial, or the
+ * service's own infrastructure failures) and are attached to the tool result
+ * regardless of any narrative the model produced — model text can never promote
+ * or override a status.
+ */
+export type GovernanceExecutionStatus = "verified" | "unverified" | "denial" | "failure" | "uncertainty";
+
+/** Pilot/Stage 2C vocabulary that may prefix a governed reason (`<status>:<basis>`). */
+const PILOT_REASON_STATUSES = new Set(["effect_verified", "effect_unverified", "denied"]);
+
+/** Bases that mean "the outcome could not be established" (unknown, not refuted). */
+const UNCERTAIN_BASES = new Set(["no_verification_supplied", "oracle_verified_but_outcome_not_committed"]);
+
+/** Pre-effect infrastructure failures: nothing ran, so no effect can exist. */
+const INFRASTRUCTURE_FAILURE =
+	/^(Security broker is required|Security broker unavailable|Execution intent journal unavailable|Governance guard unavailable)/;
+
+/** Governance-boundary refusals that arrive as handler errors rather than broker denials. */
+const SCOPE_DENIAL = /^(resource outside authorized workspace|operation not allowlisted)/;
+
+export interface GovernanceExecutionState {
+	status: GovernanceExecutionStatus;
+	/** Raw governed reason. Never model text, never a success claim by itself. */
+	reason: string;
+	/** Oracle/gate basis, when the composition root reported one. */
+	basis?: string;
+	/** Stage 2C attempt identity, when the composition root governed the attempt. */
+	attemptId?: string;
+	actionId: string;
+	correlationId: string;
+	toolName: string;
+	/** Always false: model/handler text never certifies an outcome. */
+	modelTextCertified: false;
+}
+
+/** Split a pilot reason of the form `<status>:<basis>` (never guesses). */
+function splitPilotReason(reason: string): { status?: string; basis?: string } {
+	const idx = reason.indexOf(":");
+	if (idx <= 0) return {};
+	const head = reason.slice(0, idx);
+	if (!PILOT_REASON_STATUSES.has(head)) return {};
+	return { status: head, basis: reason.slice(idx + 1) };
+}
+
+/**
+ * Map a governed result onto the five-state vocabulary.
+ *
+ * Ordering matters and is fail-closed:
+ *   1. an ok result is `verified` — the governed path only returns ok after the
+ *      independent oracle committed the effect;
+ *   2. an explicit pilot status wins over text heuristics;
+ *   3. `effect_unverified` splits into `unverified` (the oracle positively
+ *      refuted the declared consequence) and `uncertainty` (outcome unknown or
+ *      not committed);
+ *   4. pre-effect infrastructure errors are `failure`;
+ *   5. any remaining refusal is `denial`; everything else is `failure`.
+ */
+export function deriveGovernanceExecutionStatus(input: {
+	ok: boolean;
+	denied?: boolean;
+	reason: string;
+	pilot?: BrokerExecutionStatus;
+}): { status: GovernanceExecutionStatus; basis?: string } {
+	const reason = typeof input.reason === "string" ? input.reason : "";
+	const parsed = splitPilotReason(reason);
+	const basis = input.pilot?.basis ?? parsed.basis;
+	const pilotStatus = input.pilot?.status ?? parsed.status;
+
+	if (input.ok) return { status: "verified", basis };
+	if (pilotStatus === "effect_verified") return { status: "verified", basis };
+	if (pilotStatus === "denied") return { status: "denial", basis };
+	if (pilotStatus === "effect_unverified") {
+		const uncertain = basis !== undefined && UNCERTAIN_BASES.has(basis);
+		return { status: uncertain ? "uncertainty" : "unverified", basis };
+	}
+	if (INFRASTRUCTURE_FAILURE.test(reason)) return { status: "failure", basis };
+	if (SCOPE_DENIAL.test(reason)) return { status: "denial", basis };
+	if (input.denied) return { status: "denial", basis };
+	return { status: "failure", basis };
+}
+
+/**
+ * Typed failure carrying the authoritative status. The message keeps the raw
+ * governed reason verbatim (harnesses match on it, e.g. `/effect_unverified/`)
+ * prefixed with the derived state so the model sees a machine-readable outcome
+ * rather than prose it might reinterpret.
+ */
+export class GovernanceExecutionError extends Error {
+	readonly governance: GovernanceExecutionState;
+	readonly denied: boolean;
+	readonly receipt?: EvidenceReceipt;
+	constructor(state: GovernanceExecutionState, options: { denied: boolean; receipt?: EvidenceReceipt }) {
+		super(`${state.status}: ${state.reason}`);
+		this.name = "GovernanceExecutionError";
+		this.governance = state;
+		this.denied = options.denied;
+		if (options.receipt) this.receipt = options.receipt;
+	}
+	get status(): GovernanceExecutionStatus {
+		return this.governance.status;
+	}
+}
+
+/** Build the authoritative state from the governed outcome (never from model text). */
+function toState(
+	outcome: GovernedActionOutcome,
+	context: { actionId: string; correlationId: string; toolName: string },
+): GovernanceExecutionState {
+	const pilot = outcome.executionStatus;
+	const derived = deriveGovernanceExecutionStatus({
+		ok: outcome.ok,
+		denied: outcome.denied,
+		reason: outcome.reason,
+		...(pilot ? { pilot } : {}),
+	});
+	return {
+		status: derived.status,
+		reason: outcome.reason,
+		...(derived.basis !== undefined ? { basis: derived.basis } : {}),
+		...(pilot?.attemptId ? { attemptId: pilot.attemptId } : {}),
+		actionId: context.actionId,
+		correlationId: context.correlationId,
+		toolName: context.toolName,
+		modelTextCertified: false,
+	};
+}
 
 export interface BrokerAgentToolOptions {
 	service: GovernedActionService;
@@ -41,10 +174,24 @@ export function createBrokerAgentTool(options: BrokerAgentToolOptions): AgentToo
 				params,
 				security,
 			});
-			if (!result.ok) throw new Error(result.reason);
+			const context = {
+				actionId: unsigned.actionId,
+				correlationId: unsigned.correlationId,
+				toolName: options.name,
+			};
+			const state = toState(result, context);
+			if (!result.ok) {
+				// Structured, typed and authoritative: the status travels on the error so
+				// no caller parses prose, and the raw reason stays in the message so a
+				// refusal can never be laundered into a success claim.
+				throw new GovernanceExecutionError(state, {
+					denied: result.denied,
+					...(result.receipt ? { receipt: result.receipt } : {}),
+				});
+			}
 			return {
 				content: [{ type: "text" as const, text: JSON.stringify(result.result) }],
-				details: { receipt: result.receipt },
+				details: { receipt: result.receipt, governance: state },
 			};
 		},
 	} satisfies AgentTool;

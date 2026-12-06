@@ -152,6 +152,75 @@ export async function writeAll(handle: JournalFileHandle, bytes: Uint8Array): Pr
 	}
 }
 
+/**
+ * One raw journal line plus its BYTE span inside the file.
+ *
+ * Byte offsets are the only sound way to repair a torn tail: `ftruncate` keeps the first
+ * N bytes, so the recovery target must be the END OFFSET of the last validated record in
+ * the file — never the length of one serialized record (a single-record length is only the
+ * correct offset when the journal holds exactly one record).
+ */
+export interface JournalLineSpan {
+	/** Raw line text without its terminating newline. */
+	line: string;
+	/** Byte offset of this line's first byte. */
+	startOffset: number;
+	/** Byte offset just past this line (including its 0x0A when terminated). */
+	endOffset: number;
+	/** True when the line was followed by a 0x0A newline in the raw bytes. */
+	terminated: boolean;
+}
+
+export interface JournalLineScan {
+	/** Every line in file order; the last span is unterminated when the file is torn. */
+	spans: JournalLineSpan[];
+	/** Unterminated trailing bytes ("" when the file ends with a newline or is empty). */
+	incompleteTail: string;
+	/** True when the file carries non-blank bytes without a terminating newline. */
+	hasIncompleteTail: boolean;
+}
+
+/**
+ * Split raw journal text into byte-spanned lines.
+ *
+ * UTF-8 safety: a 0x0A byte can never occur inside a multi-byte sequence, so splitting the
+ * decoded text on "\n" reproduces the on-disk line boundaries exactly. Offsets are then
+ * accumulated with Buffer.byteLength, i.e. encoded bytes rather than JavaScript characters,
+ * so multi-byte content (é, 中文, emoji) cannot shift the boundary. Offsets for the *valid
+ * prefix* are exact even when the torn tail itself contains invalid UTF-8, because the
+ * prefix decodes losslessly.
+ */
+export function scanJournalLines(raw: string): JournalLineScan {
+	if (raw.length === 0) {
+		return { spans: [], incompleteTail: "", hasIncompleteTail: false };
+	}
+	const endsWithNewline = raw.endsWith("\n");
+	const parts = raw.split("\n");
+	// A trailing "\n" leaves a phantom "" element that marks the position AFTER the last
+	// newline; it is not a line and contributes no bytes. Without a trailing newline the
+	// final element is the unterminated tail, handled separately below.
+	const incompleteTail = endsWithNewline ? "" : (parts.at(-1) ?? "");
+	const spans: JournalLineSpan[] = [];
+	let cursor = 0;
+	for (let index = 0; index < parts.length - 1; index++) {
+		const line = parts[index] ?? "";
+		const startOffset = cursor;
+		cursor = startOffset + Buffer.byteLength(line, "utf8") + 1;
+		spans.push({ line, startOffset, endOffset: cursor, terminated: true });
+	}
+	if (!endsWithNewline) {
+		const tail = parts.at(-1) ?? "";
+		const startOffset = cursor;
+		spans.push({
+			line: tail,
+			startOffset,
+			endOffset: startOffset + Buffer.byteLength(tail, "utf8"),
+			terminated: false,
+		});
+	}
+	return { spans, incompleteTail, hasIncompleteTail: incompleteTail.trim().length > 0 };
+}
+
 export type JournalLockFailureKind = "lock_failure" | "lock_timeout";
 
 export class JournalLockError extends Error {

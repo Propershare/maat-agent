@@ -83,6 +83,73 @@ interface DaemonSupervisorHelloIdentity {
 	supervisorSocketPath?: string;
 }
 
+/**
+ * Narrow, read-only view of a durable supervisor owner record. Recovery code
+ * uses it to identify the exact process that holds a daemon socket without
+ * taking the registry guard or mutating any registry state.
+ */
+export interface DaemonSupervisorOwnerSummary {
+	pid: number;
+	processStartId?: string;
+	generation: string;
+	token: string;
+	socketPath: string;
+	descriptorDir: string;
+	agentDir: string;
+	phase: DaemonSupervisorOwnerPhase;
+	createdAt: string;
+	updatedAt: string;
+}
+
+/**
+ * List every durable supervisor owner record that claims the given socket.
+ * Reads are best-effort: records are written rename-atomically, so a torn read
+ * is simply skipped. Live and dead claims are both returned; callers decide how
+ * to classify them. The legacy registry location is consulted read-only while it
+ * exists (see legacyDaemonSupervisorRegistryDir) unless a registry is supplied.
+ */
+export function listDaemonSupervisorOwners(
+	socketPath: string,
+	registryDir: string | undefined = defaultDaemonSupervisorRegistryDir(),
+): DaemonSupervisorOwnerSummary[] {
+	const normalizedSocketPath = normalizeSocketPath(socketPath);
+	const records: DaemonSupervisorOwnerRecord[] = [];
+	const collect = (dir: string) => {
+		let names: string[];
+		try {
+			names = readdirSync(dir);
+		} catch {
+			return;
+		}
+		for (const name of names) {
+			if (!name.endsWith(".owner")) {
+				continue;
+			}
+			const record = readOwnerRecord(resolve(dir, name));
+			if (record && record.socketPath === normalizedSocketPath) {
+				records.push(record);
+			}
+		}
+	};
+	collect(registryDir);
+	const legacyDir = registryDir === defaultDaemonSupervisorRegistryDir() ? legacyDaemonSupervisorRegistryDir() : undefined;
+	if (legacyDir) {
+		collect(legacyDir);
+	}
+	return records.map((record) => ({
+		pid: record.pid,
+		...(record.processStartId !== undefined ? { processStartId: record.processStartId } : {}),
+		generation: record.generation,
+		token: record.token,
+		socketPath: record.socketPath,
+		descriptorDir: record.descriptorDir,
+		agentDir: record.agentDir,
+		phase: record.phase,
+		createdAt: record.createdAt,
+		updatedAt: record.updatedAt,
+	}));
+}
+
 interface AcquireDaemonSupervisorOwnershipOptions {
 	socketPath: string;
 	descriptorDir: string;
