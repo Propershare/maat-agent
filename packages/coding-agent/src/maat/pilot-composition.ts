@@ -58,7 +58,12 @@ import {
 	type Stage2CExecuteResult,
 	Stage2CGovernedExecutionLayer,
 } from "../governance/stage2c-execution.js";
-import { type DelegationCaller, type DelegationRecipient, GovernedDelegationDispatcher } from "./delegation.js";
+import {
+	type DelegationCaller,
+	type DelegationRecipient,
+	type DelegationTransport,
+	GovernedDelegationDispatcher,
+} from "./delegation.js";
 import { type BrokerClient, GovernedActionService } from "./governed-actions.js";
 import { describePilotConsequence, type PilotEffectIntent, verifyPilotEffect } from "./pilot-effect-verification.js";
 
@@ -147,6 +152,12 @@ export interface PilotCompositionOptions {
 		recipients: readonly DelegationRecipient[];
 		/** Delegation lifetime; defaults to 10 minutes. */
 		ttlMs?: number;
+		/**
+		 * Delivery transport override. The governed path is the trusted broker
+		 * (`delegate.deliver`); this exists so single-identity rigs and tests can
+		 * inject a local inbox. It is never reachable from model text.
+		 */
+		deliveryTransport?: DelegationTransport;
 	};
 }
 
@@ -538,6 +549,9 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 			recipients: options.delegation.recipients,
 			identitySecret: options.identitySecret,
 			...(options.delegation.ttlMs ? { ttlMs: options.delegation.ttlMs } : {}),
+			// Default is BROKER delivery (delegate.deliver into the recipient's 0700
+			// inbox). The delegate process never writes another agent's cell itself.
+			...(options.delegation.deliveryTransport ? { transport: options.delegation.deliveryTransport } : {}),
 		});
 		operations.set("delegate", {
 			async run(params: unknown): Promise<unknown> {

@@ -37,6 +37,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createBrokerAgentTool } from "../src/maat/broker-tool.js";
 import { createDelegateToolDefinition, delegateParameters } from "../src/maat/delegate-tool.js";
 import {
+	createLocalInboxTransport,
 	DELEGATE_PROPOSAL_KEYS,
 	DelegationDeniedError,
 	type DelegationEnvelope,
@@ -96,7 +97,10 @@ function makeDispatcher(options: {
 		],
 		identitySecret: SECRET,
 		clock: () => FIXED_NOW,
-		...(options.transport ? { transport: options.transport } : {}),
+		// These rigs run as ONE identity owning its own scratch inboxes; the governed
+		// cross-agent path (broker `delegate.deliver`) is covered by
+		// maat-delegate-broker-delivery.test.ts.
+		transport: options.transport ?? createLocalInboxTransport(),
 	});
 }
 
@@ -445,6 +449,7 @@ function makePilotRig(tag: string, options: { delegation?: boolean } = {}): Pilo
 								inboxDir: inbox("code"),
 							},
 						],
+						deliveryTransport: createLocalInboxTransport(),
 					},
 				};
 	const comp = createPilotComposition({

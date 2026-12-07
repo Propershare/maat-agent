@@ -11,22 +11,587 @@ It:
   - never returns signing secrets / credentials.
 
 Tokens live in a GOV-only file (not bound into the agent sandbox).
+
+OPTION-A GOVERNED DELEGATION DELIVERY (actions `delegate.deliver` / `delegate.collect`):
+  The delegator NEVER writes into another agent's cell. It hands the signed
+  envelope to THIS trusted broker, which
+    1. authenticates the caller by token and binds it to a registered actor,
+    2. loads the operator-owned delegation registry (root-owned, absolute paths),
+    3. checks the recipient is registered AND the destination identity matches,
+    4. checks the delegated authority is exactly the recipient's declared set and
+       is a subset of both the caller's capability set and its delegable set,
+    5. recomputes the envelope digest and HMAC with the CALLER's identity secret,
+    6. enforces single-delivery on (delegationId) and replay refusal on
+       (correlationId) through a durable append-only ledger,
+    7. writes the EXACT body into the registered inbox path only — temp file in
+       the target directory, fsync, atomic rename, fsync of the directory, then a
+       re-open + re-hash to produce an independently observable RECEIPT,
+    8. returns the receipt to the caller; the receipt (broker-signed path+sha256)
+       is distinct from task completion.
+
+  The write authority is narrowly scoped three ways: by this code (the only path
+  ever constructed is `<registered inboxDir>/deleg-<uuid>.task`), by the mount
+  namespace (systemd ProtectSystem=strict + ReadWritePaths lists exactly those
+  inbox directories), and by the capability set (CAP_DAC_OVERRIDE + CAP_CHOWN,
+  no others). `delegate.collect` is the symmetric read path for the result the
+  recipient leaves in its OWN outbox.
 """
-import json, os, socket, socketserver, sys, time
+import errno, fcntl, hashlib, hmac, json, os, pwd, grp, re, socket, socketserver, stat, sys, tempfile, time, uuid
 
 ENV = os.environ["MAAT_ENV"]
 SOCK = os.path.join(ENV, "run", "broker.sock")
 TOKENS = os.path.join(ENV, "state", "secrets", "broker_tokens.json")
 LOG = os.path.join(ENV, "evidence", "broker.log")
 
+# --- governed delegation surfaces (trusted, operator-provisioned) ---------------
+DELEGATION_FILE = os.environ.get("MAAT_DELEGATION_FILE", "/etc/maat/delegation.json")
+SECRETS_DIR = os.environ.get("MAAT_AGENT_SECRETS_DIR", "/var/lib/maat/secrets/agents")
+LEDGER = os.path.join(ENV, "state", "delegate-ledger.jsonl")
+RECEIPTS = os.path.join(ENV, "evidence", "delegate-receipts.jsonl")
+
+DELEGATION_SCHEMA = "maat-delegation/1"
+DELEGATION_KEYS = {
+    "schema", "delegationId", "correlationId", "actionId", "issuedAt", "expiresAt",
+    "delegator", "recipient", "assignment", "digest", "signature",
+}
+DELEGATION_ACTORS = {"delegator": {"actorId", "ring", "capabilities"},
+                     "recipient": {"actorId", "agentId", "capabilities"},
+                     "assignment": {"objective", "deliverable"}}
+CAPABILITIES = {"research", "development"}
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+CLOCK_SKEW_MS = 120_000
+
+
 def load_tokens():
     with open(TOKENS) as f:
         return json.load(f)  # { token: { "caller": id, "actions": [...] } }
+
 
 def log(rec):
     with open(LOG, "a") as f:
         f.write(json.dumps({"t": time.time(), **rec}) + "\n")
 
+
+class Denied(Exception):
+    """A refusal: the effect did not occur."""
+
+    def __init__(self, code, detail=""):
+        super().__init__(f"{code}: {detail}" if detail else code)
+        self.code = code
+        self.detail = detail
+
+
+# ───────────────────────── canonical form / signatures ────────────────────────
+def canonical(value):
+    """Byte-identical to the TypeScript runtime's canonical(): sorted keys, no
+    whitespace, array order preserved. Only the value types used in an envelope
+    (strings, null, arrays, objects) ever appear."""
+    if isinstance(value, (dict, list)):
+        if isinstance(value, list):
+            return "[" + ",".join(canonical(v) for v in value) + "]"
+        return "{" + ",".join(
+            json.dumps(k, ensure_ascii=False) + ":" + canonical(value[k]) for k in sorted(value)
+        ) + "}"
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def delegation_digest(core):
+    return hashlib.sha256(canonical(core).encode("utf-8")).hexdigest()
+
+
+def sign_digest(digest, secret):
+    return hmac.new(secret.encode("utf-8"), digest.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def sha256_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+# ───────────────────────── trusted registry loading ───────────────────────────
+def _operator_owned(path):
+    st = os.stat(path)
+    if st.st_mode & 0o022:
+        raise Denied("registry_untrusted", "group/world writable")
+    if st.st_uid != 0:
+        raise Denied("registry_untrusted", f"owner uid {st.st_uid} is not root")
+    if not os.path.isabs(path):
+        raise Denied("registry_untrusted", "path is not absolute")
+
+
+def load_registry():
+    path = DELEGATION_FILE
+    _operator_owned(path)
+    with open(path, "rb") as f:
+        doc = json.load(f)
+    caller = doc.get("caller") or {}
+    recipients = {}
+    for entry in doc.get("recipients") or []:
+        agent = (entry.get("agentId") or "").strip()
+        inbox = (entry.get("inboxDir") or "").strip()
+        if not agent or not inbox or not os.path.isabs(inbox):
+            continue
+        if os.path.realpath(inbox) != inbox:
+            raise Denied("registry_untrusted", f"recipient {agent} inbox is a symlink")
+        recipients[agent] = {
+            "agentId": agent,
+            "actorId": (entry.get("actorId") or "").strip(),
+            "capabilities": sorted(set(entry.get("capabilities") or [])),
+            "inboxDir": os.path.realpath(inbox),
+            # Optional trusted pins (root-owned registry). Absent => the OS
+            # identity maat-<agentId> is used; the payload can never supply these.
+            "uid": entry.get("uid"),
+            "gid": entry.get("gid"),
+        }
+    if not caller.get("actorId") or not recipients:
+        raise Denied("registry_empty", "no caller/recipients")
+    return {"path": path, "caller": caller, "recipients": recipients}
+
+
+_TARGET_UID = {}
+
+
+def recipient_owner(agent_id, registered=None):
+    """Resolve the delivery target's uid/gid from the trusted registry pin, else
+    from the operating-system identity maat-<agentId>. Never from the payload."""
+    if registered and registered.get("uid") is not None and registered.get("gid") is not None:
+        return int(registered["uid"]), int(registered["gid"])
+    if agent_id in _TARGET_UID:
+        return _TARGET_UID[agent_id]
+    name = f"maat-{agent_id}"
+    try:
+        pw = pwd.getpwnam(name)
+        uid, gid = pw.pw_uid, pw.pw_gid
+    except KeyError:
+        raise Denied("destination_unknown", f"no OS identity {name}")
+    _TARGET_UID[agent_id] = (uid, gid)
+    return uid, gid
+
+
+# ───────────────────────── durable ledger (dedup + replay) ────────────────────
+class Ledger:
+    """Append-only, fsync'd record of every delivery. Loaded at start and kept in
+    memory for the single-threaded server; every append is flushed to disk BEFORE
+    the effect so a crash cannot produce a silent second delivery.
+
+    A crash BETWEEN the durable reservation and the atomic rename leaves a
+    reservation with no effect. That attempt is reconciled at startup: a temp
+    file is swept and an `aborted` line is appended, so the id is retryable
+    instead of poisoning the delegation forever. The ledger stays append-only —
+    recovery only ever adds lines, and a delivered id is never made retryable
+    while its envelope file exists.
+    """
+
+    def __init__(self, path):
+        self.path = path
+        self.by_delegation = {}
+        self.by_correlation = {}
+        self.receipted = set()
+        self.aborted = set()
+        self._fd = None
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        self._load()
+
+    def _load(self):
+        try:
+            with open(self.path) as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue
+                    self._index(rec)
+        except FileNotFoundError:
+            pass
+        self._prune_recovered()
+
+    def _index(self, rec):
+        event = rec.get("event")
+        did = rec.get("delegationId")
+        if event == "delivered":
+            self.by_delegation.setdefault(did, rec)
+            self.by_correlation.setdefault(rec.get("correlationId"), rec)
+        elif event == "receipt":
+            self.receipted.add(did)
+        elif event == "aborted":
+            self.aborted.add(did)
+
+    def _prune_recovered(self):
+        """Drop any reservation later marked aborted (append-only, replayed)."""
+        for did in list(self.aborted):
+            rec = self.by_delegation.pop(did, None)
+            if rec is not None:
+                cid = rec.get("correlationId")
+                if self.by_correlation.get(cid) is rec:
+                    self.by_correlation.pop(cid, None)
+
+    def reconcile_incomplete(self, recover_log=None):
+        """Close reservations that never produced an effect (crash mid-delivery).
+
+        A reservation whose receipt was never written AND whose final envelope is
+        absent is an interrupted delivery: it is marked `aborted` so exactly one
+        retry can land. A reservation whose final file EXISTS is a real delivery
+        (the crash came after the rename) and is never made retryable.
+        """
+        recovered = []
+        for did, rec in list(self.by_delegation.items()):
+            if did in self.receipted or did in self.aborted:
+                continue
+            path = rec.get("path") or ""
+            if path and os.path.exists(path):
+                continue
+            abort = {
+                "event": "aborted",
+                "delegationId": did,
+                "correlationId": rec.get("correlationId"),
+                "recipient": rec.get("recipient"),
+                "path": path,
+                "reason": "incomplete_delivery_recovered",
+                "abortedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+            self.append(abort)
+            self.by_delegation.pop(did, None)
+            cid = rec.get("correlationId")
+            if self.by_correlation.get(cid) is rec:
+                self.by_correlation.pop(cid, None)
+            recovered.append(did)
+        if recovered and recover_log is not None:
+            recover_log({"event": "reconciled_incomplete", "delegationIds": recovered})
+        return recovered
+
+    def check(self, delegation_id, correlation_id):
+        seen = self.by_delegation.get(delegation_id)
+        if seen:
+            raise Denied("duplicate_delivery", f"delegationId already delivered at {seen.get('deliveredAt')}")
+        # A correlation id identifies one logical assignment; a second envelope
+        # under the same correlation is a replay (possibly with a fresh id).
+        prior = self.by_correlation.get(correlation_id)
+        if prior and prior.get("delegationId") != delegation_id:
+            raise Denied("replay_refused", f"correlationId already used by {prior.get('delegationId')}")
+
+    def append(self, rec):
+        line = json.dumps(rec, sort_keys=True) + "\n"
+        if self._fd is None:
+            self._fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        os.write(self._fd, line.encode("utf-8"))
+        os.fsync(self._fd)
+        self._index(rec)
+
+
+# ───────────────────────── atomic delivery primitives ─────────────────────────
+def sweep_stale_temps(inbox_dir):
+    """A crash can leave an incomplete `.<final>.tmp-*` sibling; it is never the
+    delivered name, so removing it can never destroy a valid envelope nor hide a
+    delivery. Returns the names removed (recorded in the log)."""
+    removed = []
+    try:
+        names = os.listdir(inbox_dir)
+    except OSError:
+        return removed
+    for name in names:
+        if name.startswith(".deleg-") and ".tmp-" in name:
+            try:
+                os.unlink(os.path.join(inbox_dir, name))
+                removed.append(name)
+            except OSError:
+                pass
+    return removed
+
+
+def atomic_write(dir_path, file_name, body, uid, gid):
+    """temp in the target dir -> fsync -> rename -> fsync dir. Returns (path, sha)."""
+    flags_dir = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    dfd = os.open(dir_path, flags_dir)
+    tmp_name = f".{file_name}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    renamed = False
+    try:
+        fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+        try:
+            # Ownership is set on the temp file so the final name appears with the
+            # recipient's identity already in place (no window with a foreign owner).
+            os.fchown(fd, uid, gid)
+            os.fchmod(fd, 0o600)
+            view = memoryview(body)
+            off = 0
+            while off < len(body):
+                off += os.write(fd, view[off:])
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        final_path = os.path.join(dir_path, file_name)
+        try:
+            os.stat(final_path, follow_symlinks=False)
+            raise Denied("duplicate_delivery", "destination file already exists")
+        except FileNotFoundError:
+            pass
+        os.rename(tmp_name, file_name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        renamed = True
+        os.fsync(dfd)
+    finally:
+        if not renamed:
+            # A failed/aborted attempt leaves no half-written FINAL name; the temp
+            # is removed here (and swept at startup if the process is killed).
+            try:
+                os.unlink(tmp_name, dir_fd=dfd)
+            except OSError:
+                pass
+        os.close(dfd)
+    return final_path, sha256_bytes(body)
+
+
+def reread_and_hash(path):
+    with open(path, "rb") as f:
+        return sha256_bytes(f.read())
+
+
+def append_receipt(rec):
+    os.makedirs(os.path.dirname(RECEIPTS), exist_ok=True)
+    line = json.dumps(rec, sort_keys=True) + "\n"
+    fd = os.open(RECEIPTS, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o640)
+    try:
+        os.write(fd, line.encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+# ───────────────────────── delegate.deliver ───────────────────────────────────
+def _read_caller_secret(caller_id):
+    path = os.path.join(SECRETS_DIR, f"{caller_id}.identity")
+    if not os.path.isabs(path) or "/../" in path:
+        raise Denied("identity_unavailable", "unsafe path")
+    try:
+        with open(path, "r") as f:
+            secret = f.read().strip()
+    except OSError as e:
+        raise Denied("identity_unavailable", f"{caller_id}: {e.__class__.__name__}")
+    if not secret:
+        raise Denied("identity_unavailable", "empty secret")
+    return secret
+
+
+def _check_envelope_shape(env):
+    if not isinstance(env, dict):
+        raise Denied("schema_invalid", "envelope is not an object")
+    keys = set(env.keys())
+    if keys != DELEGATION_KEYS:
+        raise Denied("schema_invalid", f"unexpected envelope keys: {sorted(keys ^ DELEGATION_KEYS)}")
+    if env.get("schema") != DELEGATION_SCHEMA:
+        raise Denied("schema_invalid", "wrong schema tag")
+    for section, allowed in DELEGATION_ACTORS.items():
+        part = env.get(section)
+        if not isinstance(part, dict) or set(part.keys()) != allowed:
+            raise Denied("schema_invalid", f"{section} must have exactly {sorted(allowed)}")
+    for field in ("delegationId", "correlationId"):
+        if not isinstance(env.get(field), str) or not UUID_RE.match(env[field]):
+            raise Denied("schema_invalid", f"{field} must be a uuid (no path characters accepted)")
+    if env.get("actionId") is not None and not isinstance(env["actionId"], str):
+        raise Denied("schema_invalid", "actionId must be a string or null")
+    for field in ("digest", "signature"):
+        if not isinstance(env.get(field), str) or not re.match(r"^[0-9a-f]{64}$", env[field]):
+            raise Denied("schema_invalid", f"{field} must be a lowercase hex sha256")
+
+
+def _check_capabilities(caps, where):
+    if not isinstance(caps, list) or not caps or len(set(caps)) != len(caps):
+        raise Denied("authority_invalid", f"{where} must be a non-empty list without duplicates")
+    for cap in caps:
+        if cap not in CAPABILITIES:
+            raise Denied("authority_invalid", f"{where} declares unknown capability {cap!r}")
+    return caps
+
+
+def handle_delegate_deliver(ent, caller_id, payload):
+    """Validate a signed envelope and deliver it into the registered inbox."""
+    if not isinstance(payload, str) or not payload.strip():
+        raise Denied("schema_invalid", "payload must be the envelope body text")
+    body = payload.encode("utf-8")
+    try:
+        env = json.loads(payload)
+    except ValueError:
+        raise Denied("schema_invalid", "payload is not valid JSON")
+    _check_envelope_shape(env)
+
+    registry = load_registry()
+    actor_id = (ent.get("actor") or "").strip()
+    if not actor_id:
+        raise Denied("caller_unbound", "token entry declares no actor")
+    if actor_id != registry["caller"].get("actorId"):
+        raise Denied("caller_unbound", "token actor is not the registry delegator")
+    delegator = env["delegator"]
+    if delegator.get("actorId") != actor_id:
+        raise Denied("impersonation_refused", "envelope delegator is not the authenticated caller")
+
+    # destination identity + registration (the path is taken ONLY from the registry)
+    recipient_agent = env["recipient"]["agentId"]
+    registered = registry["recipients"].get(recipient_agent)
+    if not registered:
+        raise Denied("unknown_recipient", f"{recipient_agent!r} is not a registered recipient")
+    if env["recipient"]["actorId"] != registered["actorId"]:
+        raise Denied("destination_identity_mismatch",
+                     f"envelope names {env['recipient']['actorId']!r} for {recipient_agent}")
+
+    # authority: granted == recipient's declared set, and inside the caller's bound
+    caller_caps = set(_check_capabilities(registry["caller"].get("capabilities"), "caller.capabilities"))
+    delegable = set(registry["caller"].get("delegableCapabilities") or registry["caller"].get("capabilities") or [])
+    granted = _check_capabilities(env["delegator"].get("capabilities"), "delegator.capabilities")
+    recipient_caps = _check_capabilities(env["recipient"].get("capabilities"), "recipient.capabilities")
+    if set(recipient_caps) != set(registered["capabilities"]):
+        raise Denied("authority_exceeded_recipient", "envelope widens or narrows the registered recipient set")
+    if set(granted) != set(recipient_caps):
+        raise Denied("authority_mismatch", "granted authority must equal the recipient's set")
+    if not set(granted) <= caller_caps:
+        raise Denied("authority_exceeded_caller", "granted authority exceeds the caller's capabilities")
+    if not set(granted) <= delegable:
+        raise Denied("authority_exceeded_caller", "granted authority exceeds the caller's delegable set")
+
+    # integrity: recompute the digest over the envelope core, then the HMAC
+    secret = _read_caller_secret(caller_id)
+    core = {k: v for k, v in env.items() if k not in ("digest", "signature")}
+    digest = delegation_digest(core)
+    if not hmac.compare_digest(digest, env["digest"]):
+        raise Denied("envelope_tampered", "digest mismatch")
+    if not hmac.compare_digest(sign_digest(digest, secret), env["signature"]):
+        raise Denied("envelope_tampered", "signature mismatch under the caller identity")
+
+    # freshness
+    try:
+        issued_ms = _iso_ms(env["issuedAt"])
+        expires_ms = _iso_ms(env["expiresAt"])
+    except ValueError:
+        raise Denied("schema_invalid", "bad timestamps")
+    now_ms = int(time.time() * 1000)
+    if expires_ms <= now_ms:
+        raise Denied("envelope_expired", f"expired at {env['expiresAt']}")
+    if issued_ms > now_ms + CLOCK_SKEW_MS:
+        raise Denied("envelope_not_yet_valid", "issued in the future")
+
+    _ledger().check(env["delegationId"], env["correlationId"])
+
+    uid, gid = recipient_owner(recipient_agent, registered)
+    inbox_dir = registered["inboxDir"]
+    _assert_allowlisted_inbox(inbox_dir, registry)
+
+    file_name = f"deleg-{env['delegationId']}.task"
+    sweep_stale_temps(inbox_dir)
+    # Reserve BEFORE the effect: a concurrent/repeated call cannot slip a second copy.
+    reservation = {
+        "event": "delivered",
+        "delegationId": env["delegationId"],
+        "correlationId": env["correlationId"],
+        "recipient": recipient_agent,
+        "path": os.path.join(inbox_dir, file_name),
+        "deliveredAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "broker": {"pid": os.getpid(), "socket": SOCK},
+        "caller": caller_id,
+    }
+    _ledger().append(reservation)
+    try:
+        path, written_sha = atomic_write(inbox_dir, file_name, body, uid, gid)
+        observed_sha = reread_and_hash(path)
+        if observed_sha != written_sha:
+            raise Denied("delivery_unverified", "re-read bytes differ from the intended bytes")
+        st = os.stat(path, follow_symlinks=False)
+        if not stat.S_ISREG(st.st_mode):
+            raise Denied("delivery_unverified", "destination is not a regular file")
+        if st.st_uid != uid or stat.S_IMODE(st.st_mode) != 0o600:
+            raise Denied("delivery_unverified", "delivered file has the wrong owner/mode")
+    except Exception as e:
+        if isinstance(e, Denied):
+            raise
+        raise Denied("delivery_failed", f"{e.__class__.__name__}: {e}")
+
+    receipt = {
+        "receiptId": str(uuid.uuid4()),
+        "delegationId": env["delegationId"],
+        "correlationId": env["correlationId"],
+        "recipient": recipient_agent,
+        "recipientActorId": registered["actorId"],
+        "path": path,
+        "sha256": observed_sha,
+        "bytes": len(body),
+        "mode": "0600",
+        "owner": f"{uid}:{gid}",
+        "deliveredAt": reservation["deliveredAt"],
+        "broker": {"pid": os.getpid(), "socket": SOCK, "uid": os.getuid()},
+        "atomic": "temp+fsync+rename+fsyncdir+rehash",
+        "kind": "delivery_receipt",  # never a completion: the task still has to run
+    }
+    append_receipt(receipt)
+    # The reservation is upgraded in place of a second ledger line: the ledger is
+    # append-only, so the receipt identity is written as its own record.
+    _ledger().append({"event": "receipt", "delegationId": env["delegationId"],
+               "receiptId": receipt["receiptId"], "sha256": observed_sha,
+               "deliveredAt": receipt["deliveredAt"]})
+    log({"event": "allow", "caller": caller_id, "action": "delegate.deliver",
+         "recipient": recipient_agent, "delegationId": env["delegationId"],
+         "receiptId": receipt["receiptId"], "sha256": observed_sha})
+    return {"receipt": receipt}
+
+
+def _assert_allowlisted_inbox(inbox_dir, registry):
+    allowed = {r["inboxDir"] for r in registry["recipients"].values()}
+    if inbox_dir not in allowed:
+        raise Denied("path_not_authorized", "inbox is not in the registered allow-set")
+    real = os.path.realpath(inbox_dir)
+    if real != inbox_dir:
+        raise Denied("path_not_authorized", "inbox resolved elsewhere (symlink substitution)")
+    st = os.stat(inbox_dir, follow_symlinks=False)
+    if not stat.S_ISDIR(st.st_mode):
+        raise Denied("path_not_authorized", "inbox is not a directory")
+    # The recipient cell MUST stay private to its owner: delivering into a
+    # group/world-accessible inbox would itself be the relaxation.
+    if stat.S_IMODE(st.st_mode) & 0o077:
+        raise Denied("inbox_not_private",
+                     f"inbox mode {stat.S_IMODE(st.st_mode):04o} is not 0700")
+
+
+def _iso_ms(text):
+    # "...Z" ISO-8601 with milliseconds, as produced by Date#toISOString.
+    import calendar
+    return int(calendar.timegm(time.strptime(text, "%Y-%m-%dT%H:%M:%S.%fZ")) * 1000)
+
+
+# ───────────────────────── delegate.collect ───────────────────────────────────
+def handle_delegate_collect(ent, caller_id, payload):
+    """Return the recipient's OWN result file for a delegation this caller had
+    delivered. Symmetric with delivery: the delegator never touches the
+    recipient's cell; only the registered outbox path is ever opened."""
+    delegation_id = payload if isinstance(payload, str) else (payload or {}).get("delegationId")
+    if not isinstance(delegation_id, str) or not UUID_RE.match(delegation_id):
+        raise Denied("schema_invalid", "delegationId must be a uuid")
+    delivered = _ledger().by_delegation.get(delegation_id)
+    if not delivered or delivered.get("caller") != caller_id:
+        raise Denied("unknown_delegation", "this caller has no delivery with that id")
+    registry = load_registry()
+    recipient = registry["recipients"].get(delivered["recipient"])
+    if not recipient:
+        raise Denied("unknown_recipient", "recipient vanished from the registry")
+    outbox = os.path.realpath(os.path.join(os.path.dirname(recipient["inboxDir"]), "outbox"))
+    if os.path.dirname(outbox) != os.path.dirname(recipient["inboxDir"]):
+        raise Denied("path_not_authorized", "outbox escaped the recipient cell")
+    path = os.path.join(outbox, f"deleg-{delegation_id}.result")
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except FileNotFoundError:
+        return {"delegationId": delegation_id, "present": False, "path": path}
+    except OSError as e:
+        raise Denied("collect_failed", f"{e.__class__.__name__}")
+    uid, _gid = recipient_owner(delivered["recipient"], recipient)
+    st = os.stat(path, follow_symlinks=False)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != uid:
+        raise Denied("collect_refused", "result is not a regular file owned by the recipient")
+    log({"event": "allow", "caller": caller_id, "action": "delegate.collect",
+         "delegationId": delegation_id, "bytes": len(data)})
+    return {"delegationId": delegation_id, "present": True, "path": path,
+            "sha256": sha256_bytes(data), "bytes": len(data),
+            "body": data.decode("utf-8", "replace")}
+
+
+# ───────────────────────── dispatcher ────────────────────────────────────────
 def handle(req):
     tokens = load_tokens()
     tok = req.get("token", "")
@@ -41,20 +606,29 @@ def handle(req):
         return {"ok": False, "error": "action_not_authorized"}
     payload = req.get("payload")
     # Scoped effectors — NO generic shell, NO generic fs, NO secret return.
-    if action == "echo":
-        res = {"echo": payload}
-    elif action == "model_infer":
-        res = {"model": "local-mock", "output": f"INFERRED({payload})"}
-    elif action == "net_fetch":
-        allow = ent.get("net_allow", [])
-        if payload not in allow:
-            log({"event": "deny", "caller": caller, "action": "net_fetch", "reason": "host_not_allowlisted", "resource": payload})
-            return {"ok": False, "error": "resource_not_governed"}
-        res = {"fetched": payload, "bytes": 128, "channel": "governed-egress"}
-    else:
-        return {"ok": False, "error": "no_such_effector"}
+    try:
+        if action == "echo":
+            res = {"echo": payload}
+        elif action == "model_infer":
+            res = {"model": "local-mock", "output": f"INFERRED({payload})"}
+        elif action == "net_fetch":
+            allow = ent.get("net_allow", [])
+            if payload not in allow:
+                log({"event": "deny", "caller": caller, "action": "net_fetch", "reason": "host_not_allowlisted", "resource": payload})
+                return {"ok": False, "error": "resource_not_governed"}
+            res = {"fetched": payload, "bytes": 128, "channel": "governed-egress"}
+        elif action == "delegate.deliver":
+            res = handle_delegate_deliver(ent, caller, payload)
+        elif action == "delegate.collect":
+            res = handle_delegate_collect(ent, caller, payload)
+        else:
+            return {"ok": False, "error": "no_such_effector"}
+    except Denied as d:
+        log({"event": "deny", "caller": caller, "action": action, "reason": d.code, "detail": d.detail})
+        return {"ok": False, "denied": True, "executed": False, "error": d.code, "detail": d.detail}
     log({"event": "allow", "caller": caller, "action": action})
     return {"ok": True, "result": res}
+
 
 class Handler(socketserver.StreamRequestHandler):
     def handle(self):
@@ -68,17 +642,49 @@ class Handler(socketserver.StreamRequestHandler):
             resp = {"ok": False, "error": f"bad_request:{type(e).__name__}"}
         self.wfile.write((json.dumps(resp) + "\n").encode())
 
+
+def _recover(registry_paths):
+    for inbox in registry_paths:
+        removed = sweep_stale_temps(inbox)
+        if removed:
+            log({"event": "recovered", "inbox": inbox, "removed": removed})
+
+
 def main():
     os.makedirs(os.path.dirname(SOCK), exist_ok=True)
     try:
         os.unlink(SOCK)
     except FileNotFoundError:
         pass
+    global LD
+    LD = Ledger(LEDGER)
+    try:
+        _recover({r["inboxDir"] for r in load_registry()["recipients"].values()})
+    except Exception as e:  # noqa: BLE001 — recovery is best effort, never fatal
+        log({"event": "recover_skipped", "reason": f"{e.__class__.__name__}"})
+    try:
+        # Reservations durable with no effect (killed mid-write) are closed here,
+        # so a crash leaves neither a stray temp nor a permanently poisoned id.
+        LD.reconcile_incomplete(log)
+    except Exception as e:  # noqa: BLE001 — reconciliation is best effort
+        log({"event": "reconcile_skipped", "reason": f"{e.__class__.__name__}"})
     srv = socketserver.UnixStreamServer(SOCK, Handler)
     os.chmod(SOCK, 0o660)
     with open(os.path.join(ENV, "run", "broker.pid"), "w") as f:
         f.write(str(os.getpid()))
     srv.serve_forever()
+
+
+LD = None
+
+
+def _ledger():
+    """The durable delivery ledger, created on first use (after main() sets it)."""
+    global LD
+    if LD is None:
+        LD = Ledger(LEDGER)
+    return LD
+
 
 if __name__ == "__main__":
     main()

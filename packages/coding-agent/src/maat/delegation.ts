@@ -1,5 +1,6 @@
+import { execFileSync } from "node:child_process";
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
-import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 /**
@@ -109,6 +110,8 @@ export interface DelegationRecord {
 	envelopeSignature: string;
 	issuedAt: string;
 	expiresAt: string;
+	/** Broker delivery receipt for this envelope (independent of task completion). */
+	delivery?: BrokerDeliveryReceipt;
 }
 
 export type DelegationDenialCode =
@@ -141,9 +144,125 @@ export class DelegationFailureError extends Error {
 	}
 }
 
+/** Transport contract: deliver one signed envelope for a registered recipient. */
+export type DelegationTransport = (
+	envelope: DelegationEnvelope,
+	recipient: DelegationRecipient,
+) => DelegationTransportResult;
+
 export interface DelegationTransportResult {
 	path: string;
 	sha256: string;
+	/** Independently observable delivery receipt produced by the trusted broker. */
+	receipt?: BrokerDeliveryReceipt;
+}
+
+/** Receipt returned by the trusted broker for one delivered envelope. */
+export interface BrokerDeliveryReceipt {
+	receiptId: string;
+	delegationId: string;
+	correlationId: string;
+	recipient: string;
+	recipientActorId: string;
+	path: string;
+	sha256: string;
+	bytes: number;
+	mode: string;
+	owner: string;
+	deliveredAt: string;
+	broker: { pid: number; socket: string; uid?: number };
+	atomic: string;
+	kind: string;
+}
+
+export interface BrokerDeliveryOptions {
+	/** Trusted broker socket for THIS caller (e.g. /var/lib/maat/broker/orch/run/broker.sock). */
+	socketPath: string;
+	/** File holding this caller's broker token (systemd LoadCredential `brokertoken`). */
+	tokenFile: string;
+	/** Broker client helper (root-owned, read-only). */
+	clientPath?: string;
+	/** Per-call timeout for the broker round trip. */
+	timeoutMs?: number;
+	python?: string;
+}
+
+/**
+ * Broker-mediated delivery (Option A).
+ *
+ * The delegate NEVER writes into another agent's cell. It hands the signed
+ * envelope body to the trusted broker (`delegate.deliver`), which authenticates
+ * the caller, validates recipient/authority/integrity/destination, enforces
+ * single-delivery, and performs the atomic write into the registered 0700 inbox.
+ * Success requires the broker's receipt to hash to exactly the bytes sent, so a
+ * write that did not land can never be reported as delivered.
+ */
+export function createBrokerDeliveryTransport(
+	options: BrokerDeliveryOptions,
+): (envelope: DelegationEnvelope, recipient: DelegationRecipient) => DelegationTransportResult {
+	const client = options.clientPath ?? "/usr/local/lib/maat/bin/broker-client.py";
+	const python = options.python ?? "python3";
+	const timeout = options.timeoutMs ?? 30_000;
+	return (envelope, recipient) => {
+		const body = JSON.stringify(envelope, null, 2);
+		let stdout: string;
+		try {
+			stdout = execFileSync(
+				python,
+				[
+					client,
+					"--sock",
+					options.socketPath,
+					"--token-file",
+					options.tokenFile,
+					"--action",
+					"delegate.deliver",
+					"--payload",
+					body,
+				],
+				{ encoding: "utf8", timeout, maxBuffer: 4 * 1024 * 1024 },
+			);
+		} catch (error) {
+			throw new Error(`broker delivery failed: ${error instanceof Error ? error.message : String(error)}`);
+		}
+		let response: { ok?: boolean; error?: string; detail?: string; result?: { receipt?: BrokerDeliveryReceipt } };
+		try {
+			response = JSON.parse(stdout.trim().split("\n").pop() ?? "{}");
+		} catch {
+			throw new Error(`broker delivery returned unparseable output: ${stdout.slice(0, 200)}`);
+		}
+		if (response.ok !== true) {
+			throw new Error(
+				`broker refused delivery: ${response.error ?? "unknown"}${response.detail ? ` (${response.detail})` : ""}`,
+			);
+		}
+		const receipt = response.result?.receipt;
+		if (!receipt?.path || !receipt.sha256) {
+			throw new Error("broker delivered without a receipt");
+		}
+		// End-to-end byte equality: what the broker re-read from the inbox must be
+		// exactly the body this caller signed and handed over.
+		const intended = createHash("sha256").update(body).digest("hex");
+		if (receipt.sha256 !== intended) {
+			throw new Error(`delivery receipt hash ${receipt.sha256} does not match the intended ${intended}`);
+		}
+		if (receipt.recipient !== recipient.agentId) {
+			throw new Error(`receipt names recipient ${receipt.recipient}, expected ${recipient.agentId}`);
+		}
+		return { path: receipt.path, sha256: receipt.sha256, receipt };
+	};
+}
+
+/**
+ * Local inbox transport — ONLY for single-identity rigs and tests (one caller
+ * writing an inbox it already owns). Never used by the governed composition root:
+ * cross-agent delivery MUST go through `createBrokerDeliveryTransport`.
+ */
+export function createLocalInboxTransport(): (
+	envelope: DelegationEnvelope,
+	recipient: DelegationRecipient,
+) => DelegationTransportResult {
+	return (envelope, recipient) => GovernedDelegationDispatcher.localTransport(envelope, recipient);
 }
 
 export interface DelegationDispatcherOptions {
@@ -157,7 +276,7 @@ export interface DelegationDispatcherOptions {
 	/** Max objective/deliverable length accepted from the model. */
 	maxFieldChars?: number;
 	/** Transport override for tests. Defaults to an independently verified inbox write. */
-	transport?: (envelope: DelegationEnvelope, recipient: DelegationRecipient) => DelegationTransportResult;
+	transport?: DelegationTransport;
 }
 
 function canonical(value: unknown): string {
@@ -275,7 +394,7 @@ export class GovernedDelegationDispatcher {
 		this.clock = options.clock ?? (() => Date.now());
 		this.ttlMs = options.ttlMs ?? 10 * 60_000;
 		this.maxFieldChars = options.maxFieldChars ?? 20_000;
-		this.transport = options.transport ?? GovernedDelegationDispatcher.defaultTransport;
+		this.transport = options.transport ?? GovernedDelegationDispatcher.resolveDefaultTransport();
 	}
 
 	get callerActorId(): string {
@@ -428,6 +547,7 @@ export class GovernedDelegationDispatcher {
 				capabilities: [...recipient.capabilities],
 			},
 			envelopePath: transportResult.path,
+			...(transportResult.receipt ? { delivery: transportResult.receipt } : {}),
 			envelopeDigest: digest,
 			envelopeSignature: signature,
 			issuedAt: core.issuedAt,
@@ -438,14 +558,39 @@ export class GovernedDelegationDispatcher {
 	}
 
 	/**
-	 * Default transport: write the signed envelope into the recipient inbox,
-	 * then independently re-read and re-hash it. Success requires the bytes that
-	 * landed to equal the bytes intended.
+	 * Default transport resolution — BROKER ONLY.
+	 *
+	 * A delegation is delivered by the trusted broker into the recipient's 0700
+	 * inbox; there is no direct-write path from this process. When no broker
+	 * socket + caller token are configured the transport fails CLOSED (a dispatch
+	 * error, never a silent local write), so an unconfigured runtime cannot
+	 * become a bypass.
 	 */
-	private static defaultTransport(
-		envelope: DelegationEnvelope,
-		recipient: DelegationRecipient,
-	): DelegationTransportResult {
+	private static resolveDefaultTransport(): NonNullable<DelegationDispatcherOptions["transport"]> {
+		const socketPath = process.env.MAAT_BROKER_SOCKET?.trim();
+		const credentials = process.env.CREDENTIALS_DIRECTORY?.trim();
+		const tokenFile =
+			process.env.MAAT_BROKER_TOKEN_FILE?.trim() || (credentials ? join(credentials, "brokertoken") : "");
+		if (!socketPath || !tokenFile || !existsSync(tokenFile)) {
+			return () => {
+				throw new Error(
+					"no governed delivery transport: the trusted broker socket/token is not configured (delegation is delivered by the broker, never by a direct inbox write)",
+				);
+			};
+		}
+		return createBrokerDeliveryTransport({
+			socketPath,
+			tokenFile,
+			...(process.env.MAAT_BROKER_CLIENT?.trim() ? { clientPath: process.env.MAAT_BROKER_CLIENT.trim() } : {}),
+		});
+	}
+
+	/**
+	 * Local transport: write the signed envelope into an inbox this identity
+	 * already owns, then independently re-read and re-hash it. Single-identity
+	 * rigs and tests only — the governed composition root never uses it.
+	 */
+	static localTransport(envelope: DelegationEnvelope, recipient: DelegationRecipient): DelegationTransportResult {
 		mkdirSync(recipient.inboxDir, { recursive: true });
 		const path = join(recipient.inboxDir, `deleg-${envelope.delegationId}.task`);
 		const body = JSON.stringify(envelope, null, 2);
