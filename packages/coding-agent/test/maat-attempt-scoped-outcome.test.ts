@@ -78,6 +78,37 @@ describe("attempt-scoped outcome binding", () => {
 		expect(bindOutcomeToAttempt([FIRST], {}).effectVerified).toBe(false);
 	});
 
+	it("does NOT inherit a prior effect_verified when the current assignment made ZERO tool calls", () => {
+		// A turn that called no tool has no attempt and no action identity — only the
+		// turn's start watermark. The log still ends with a prior `effect_verified`,
+		// and that record can even have been written AFTER the watermark; neither
+		// fact may be read as this assignment's outcome. Zero effects must report as
+		// zero, never as the previous assignment's success.
+		const since = "2026-12-07T09:00:00.000Z"; // before FIRST.recordedAt on purpose
+		expect(FIRST.recordedAt && FIRST.recordedAt > since).toBe(true);
+
+		const zeroToolCalls = bindOutcomeToAttempt([FIRST], { since });
+		expect(zeroToolCalls.record).toBeUndefined();
+		expect(zeroToolCalls.effectVerified).toBe(false);
+		expect(zeroToolCalls.binding).toEqual({ actionId: null, attemptId: null });
+
+		expect(selectAttemptOutcome([FIRST], { since })).toBeUndefined();
+		expect(selectAttemptOutcomes([FIRST], { since })).toEqual([]);
+		expect(effectVerifiedForAttempt([FIRST], { since })).toBe(false);
+
+		// The same holds when the identity-less read is made against a log that holds
+		// several prior successes: there is no "latest record" fallback to inherit.
+		const later: AttemptOutcomeRecord = {
+			status: "effect_verified",
+			basis: "independent_oracle",
+			actionId: "action-9",
+			attemptId: "attempt:action-9:999999999999",
+			recordedAt: "2026-12-07T11:00:00.000Z",
+		};
+		expect(effectVerifiedForAttempt([FIRST, later], { since })).toBe(false);
+		expect(bindOutcomeToAttempt([FIRST, later], { since }).effectVerified).toBe(false);
+	});
+
 	it("honours the since watermark so a reused actionId cannot leak an old attempt", () => {
 		const recycled: AttemptOutcomeRecord = {
 			status: "denied",

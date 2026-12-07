@@ -393,7 +393,13 @@ export class RefineSkippedError extends Error {}
 
 export interface AgentSessionConfig {
 	/** Authoritative governance composition installed before tools are exposed (Assignment 3). */
-	governanceComposition?: { service: import("../maat/governed-actions.js").GovernedActionService; actorId: string; secret: string; authoritative?: boolean };
+	governanceComposition?: {
+		service: import("../maat/governed-actions.js").GovernedActionService;
+		actorId: string;
+		secret: string;
+		authoritative?: boolean;
+		delegation?: boolean;
+	};
 	/** When true, the session fails closed (zero tools) if governance is not installed (trusted config, not env). */
 	authoritativeGovernance?: boolean;
 	agent: Agent;
@@ -1193,7 +1199,12 @@ export class AgentSession {
 	/** Optional mandatory governance gate evaluated before consequential tool execution (Assignment 2). */
 	public governanceGate?: import("../governance/governance-gate.js").GovernanceGate;
 	/** Governance composition root for broker-backed execution (Assignment 2/3). Installed once. */
-	private _governanceService?: { service: GovernedActionService; actorId: string; secret: string };
+	private _governanceService?: {
+		service: GovernedActionService;
+		actorId: string;
+		secret: string;
+		delegation?: boolean;
+	};
 	/** When true, the session fails closed if the governance composition root is absent. */
 	public authoritativeGovernance = false;
 	private _governanceLocked = false;
@@ -1202,7 +1213,7 @@ export class AgentSession {
 	 * removal: after install it is locked (cannot be swapped or cleared).
 	 */
 	public installGovernanceComposition(
-		cfg: { service: GovernedActionService; actorId: string; secret: string },
+		cfg: { service: GovernedActionService; actorId: string; secret: string; delegation?: boolean },
 		opts?: { authoritative?: boolean },
 	): void {
 		if (this._governanceLocked) throw new Error("governance composition root already installed and locked");
@@ -1212,7 +1223,12 @@ export class AgentSession {
 		if (!cfg.actorId?.trim() || !cfg.secret?.trim()) {
 			throw new Error("governance composition root requires actorId and secret");
 		}
-		this._governanceService = { service: cfg.service, actorId: cfg.actorId, secret: cfg.secret };
+		this._governanceService = {
+			service: cfg.service,
+			actorId: cfg.actorId,
+			secret: cfg.secret,
+			delegation: cfg.delegation === true,
+		};
 		if (opts?.authoritative) this.authoritativeGovernance = true;
 		this._governanceLocked = true;
 	}
@@ -1271,6 +1287,7 @@ export class AgentSession {
 				service: config.governanceComposition.service,
 				actorId: config.governanceComposition.actorId,
 				secret: config.governanceComposition.secret,
+				delegation: config.governanceComposition.delegation === true,
 			};
 			if (config.governanceComposition.authoritative) this.authoritativeGovernance = true;
 			this._governanceLocked = true;
@@ -9060,6 +9077,12 @@ export class AgentSession {
 				// handler runs with trusted privileges). Exposing `read` gives the model
 				// observations (file/source contents) instead of leaving it blind.
 				...(this._governanceService ? { read: {} } : {}),
+				// The `delegate` definition exists ONLY in a governed session whose
+				// trusted composition enabled delegation (a valid registry). The tool
+				// carries no dispatcher; the broker wraps it and routes execution
+				// through the composition's `tool.delegate` operation. Ungoverned or
+				// registry-less sessions never see it.
+				...(this._governanceService?.delegation === true ? { delegate: true } : {}),
 			});
 		}
 

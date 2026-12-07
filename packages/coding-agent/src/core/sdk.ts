@@ -232,7 +232,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	const serviceTier =
 		serviceTierPreference === "priority" && (!model || !supportsFastMode(model)) ? "default" : serviceTierPreference;
 
-	const allowedToolNames = options.allowedToolNames ?? options.tools ?? (options.noTools === "all" ? [] : undefined);
+	// Mutable so the authoritative governance path can add `delegate` when — and
+	// only when — a trusted delegation registry is configured.
+	let allowedToolNames = options.allowedToolNames ?? options.tools ?? (options.noTools === "all" ? [] : undefined);
 	const includeGoals = options.includeGoals ?? (options.tools !== undefined || options.noTools !== "all");
 	let initialActiveToolNames: string[] =
 		options.initialActiveToolNames ?? (options.tools ? [...options.tools] : options.noTools ? [] : ["ipython"]);
@@ -351,7 +353,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	// the evaluated agent cannot create/remove/modify — NOT the agent-writable dir, NOT env.
 	const authoritativeRequired = existsSync("/etc/maat/governance-required");
 	let governanceComposition:
-		| { service: import("../maat/governed-actions.js").GovernedActionService; actorId: string; secret: string; authoritative?: boolean }
+		| {
+				service: import("../maat/governed-actions.js").GovernedActionService;
+				actorId: string;
+				secret: string;
+				authoritative?: boolean;
+				delegation?: boolean;
+		  }
 		| undefined;
 	let governanceInitError: string | undefined;
 	if (process.env.MAAT_PILOT_GOVERNANCE === "1" || authoritativeRequired) {
@@ -371,6 +379,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// never certified). See src/maat/effect-intents.ts for the operator provisioning
 			// (root-owned file) and rollback (`sudo rm /etc/maat/effect-intents.json`).
 			const trustedEffects = loadTrustedEffectIntents();
+			const { loadTrustedDelegation } = await import("../maat/delegation-config.js");
+			const trustedDelegation = loadTrustedDelegation();
 			const pilot = createPilotComposition({
 				actorId: process.env.MAAT_PILOT_ACTOR ?? "pilot-agent",
 				identitySecret,
@@ -379,18 +389,28 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				containedRunner: process.env.MAAT_CONTAINED_RUNNER,
 				effectOwner: trustedEffects.effectOwner,
 				...(trustedEffects.loaded ? { effectIntents: trustedEffects.effectIntents } : {}),
+				...(trustedDelegation.loaded && trustedDelegation.caller
+					? { delegation: { caller: trustedDelegation.caller, recipients: trustedDelegation.recipients } }
+					: {}),
 			});
 			governanceComposition = {
 				service: pilot.service,
 				actorId: pilot.actorId,
 				secret: pilot.identitySecret,
 				authoritative: true,
+				delegation: pilot.delegationEnabled,
 			};
 			// Pilot exposes only the implemented governed execution + observation tools
 			// (bash, read). IPython stays in source but is not advertised to the
 			// authoritative pilot. `read` enters the same broker path, so the model can
-			// observe sources without bash stdout being withheld.
-			initialActiveToolNames = ["bash", "read"];
+			// observe sources without bash stdout being withheld. `delegate` is added
+			// ONLY when a trusted delegation registry configured the operation.
+			initialActiveToolNames = ["bash", "read", ...(pilot.delegationEnabled ? ["delegate"] : [])];
+			if (pilot.delegationEnabled) {
+				const allowed = new Set(allowedToolNames ?? initialActiveToolNames);
+				allowed.add("delegate");
+				allowedToolNames = [...allowed];
+			}
 		} catch (error) {
 			governanceInitError = error instanceof Error ? error.message : String(error);
 		}

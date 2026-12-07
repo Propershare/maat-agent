@@ -38,31 +38,29 @@ import {
 	type ReconciliationFinding,
 } from "../governance/action-reservation-journal.js";
 import { type BrokerRequest, type BrokerResult, SideEffectBroker } from "../governance/broker.js";
-import { ExecutionOutcomeJournal, type EojRecord } from "../governance/execution-outcome-journal.js";
 import { FileExecutionIntentJournal } from "../governance/execution-intent-journal.js";
-import { Reconciler } from "../governance/reconciliation.js";
+import { type EojRecord, ExecutionOutcomeJournal } from "../governance/execution-outcome-journal.js";
 import {
 	GitMaatEvidenceLog,
 	GovernedToolRuntime,
 	type MaatPolicyDocument,
 	MaatPolicyEngine,
+	type MaatPolicyRule,
 	PolicyGuard,
 	type ToolHandler,
 } from "../governance/index.js";
+import { Reconciler } from "../governance/reconciliation.js";
 import { InMemoryReplayStore, type SecurityConfig } from "../governance/security.js";
 import {
 	type EffectEvidenceContract,
 	type EffectVerificationOutcome,
-	Stage2CGovernedExecutionLayer,
 	type Stage2CExecuteDescriptor,
 	type Stage2CExecuteResult,
+	Stage2CGovernedExecutionLayer,
 } from "../governance/stage2c-execution.js";
+import { type DelegationCaller, type DelegationRecipient, GovernedDelegationDispatcher } from "./delegation.js";
 import { type BrokerClient, GovernedActionService } from "./governed-actions.js";
-import {
-	describePilotConsequence,
-	type PilotEffectIntent,
-	verifyPilotEffect,
-} from "./pilot-effect-verification.js";
+import { describePilotConsequence, type PilotEffectIntent, verifyPilotEffect } from "./pilot-effect-verification.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -136,6 +134,20 @@ export interface PilotCompositionOptions {
 		/** D5/D10: held only by the reconciler; may never equal identitySecret. */
 		secret: string;
 	};
+	/**
+	 * Governed delegation registry (trusted composition root). Supplying it
+	 * registers the `delegate` operation and the `tool.delegate` policy allow
+	 * rule. The caller identity and capabilities are the trusted runtime's; the
+	 * model only ever proposes {agent, objective, deliverable}. Absent => no
+	 * `delegate` operation exists and a delegate call fails closed as
+	 * "operation not allowlisted".
+	 */
+	delegation?: {
+		caller: DelegationCaller;
+		recipients: readonly DelegationRecipient[];
+		/** Delegation lifetime; defaults to 10 minutes. */
+		ttlMs?: number;
+	};
 }
 
 /** One authority-side reconciliation request (never reachable from model text). */
@@ -182,6 +194,8 @@ export interface PilotComposition {
 		layer: Stage2CGovernedExecutionLayer;
 	};
 	stateRoot: string;
+	/** True only when a trusted delegation registry was supplied. */
+	delegationEnabled: boolean;
 	/** Last authoritative status asserted for an execution (undefined before any run). */
 	lastStatus?: PilotExecutionStatus;
 	statusFor(actionId: string): PilotExecutionStatus | undefined;
@@ -190,26 +204,49 @@ export interface PilotComposition {
 	 * supplied. Authority-only: it is never installed into a session.
 	 */
 	reconciliation?: PilotReconciliationAuthority;
-	installInto(session: { installGovernanceComposition: (cfg: { service: GovernedActionService; actorId: string; secret: string }, opts?: { authoritative?: boolean }) => void }): void;
+	installInto(session: {
+		installGovernanceComposition: (
+			cfg: { service: GovernedActionService; actorId: string; secret: string },
+			opts?: { authoritative?: boolean },
+		) => void;
+	}): void;
 }
 
 interface Operation {
 	run(params: unknown): Promise<unknown>;
 }
 
-const pilotPolicy: MaatPolicyDocument = {
-	id: "maat-pilot-v1",
-	name: "Ma'at Pilot Policy",
-	version: "1",
-	rules: [
-		{ id: "allow-bash", when: { action: "tool.bash" }, then: "allow", reason: "authorized contained shell" },
-		{ id: "allow-read", when: { action: "tool.read" }, then: "allow", reason: "authorized contained read" },
-	],
-};
+const pilotPolicyRules: MaatPolicyRule[] = [
+	// biome-ignore lint/suspicious/noThenProperty: `then` is the policy verdict field, not a thenable
+	{ id: "allow-bash", when: { action: "tool.bash" }, then: "allow", reason: "authorized contained shell" },
+	// biome-ignore lint/suspicious/noThenProperty: `then` is the policy verdict field, not a thenable
+	{ id: "allow-read", when: { action: "tool.read" }, then: "allow", reason: "authorized contained read" },
+];
+
+/** Policy for a composition; a `tool.delegate` allow rule exists only when delegation is wired. */
+function buildPilotPolicy(withDelegation: boolean): MaatPolicyDocument {
+	return {
+		id: "maat-pilot-v1",
+		name: "Ma'at Pilot Policy",
+		version: "1",
+		rules: withDelegation
+			? [
+					...pilotPolicyRules,
+					{
+						id: "allow-delegate",
+						when: { action: "tool.delegate" },
+						// biome-ignore lint/suspicious/noThenProperty: `then` is the policy verdict field, not a thenable
+						then: "allow",
+						reason: "authorized governed delegation dispatch",
+					},
+				]
+			: [...pilotPolicyRules],
+	};
+}
 
 function assertWithinWorkspace(workspace: string, target: string): string {
 	const ws = workspace.replace(/\/+$/, "");
-	if (!target.startsWith(ws + "/") && target !== ws) {
+	if (!target.startsWith(`${ws}/`) && target !== ws) {
 		throw new Error(`resource outside authorized workspace: ${target}`);
 	}
 	return target;
@@ -251,9 +288,7 @@ function releaseClaimLineHash(claimJournalPath: string, intentId: string): strin
 			const parsed = JSON.parse(line) as { intentId?: string };
 			if (parsed.intentId !== intentId) continue;
 			return createHash("sha256").update(line, "utf8").digest("hex");
-		} catch {
-			continue;
-		}
+		} catch {}
 	}
 	return undefined;
 }
@@ -283,6 +318,8 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 	// next to the journal file. Existing content is never modified.
 	mkdirSync(`${stateRoot}/journals`, { recursive: true });
 	mkdirSync(`${stateRoot}/evidence`, { recursive: true });
+
+	const pilotPolicy = buildPilotPolicy(Boolean(options.delegation));
 
 	const evidence = new GitMaatEvidenceLog(`${stateRoot}/evidence/pilot-evidence.jsonl`);
 	const intentJournalPath = `${stateRoot}/journals/pilot-intent.jsonl`;
@@ -463,7 +500,9 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 						// refusal that the independent oracle confirms had no effect.
 						const stderr = (error as { stderr?: unknown }).stderr;
 						const detail = typeof stderr === "string" && stderr.trim() ? stderr.trim() : "";
-						throw new Error(`${error instanceof Error ? error.message : String(error)}${detail ? `\n${detail}` : ""}`);
+						throw new Error(
+							`${error instanceof Error ? error.message : String(error)}${detail ? `\n${detail}` : ""}`,
+						);
 					}
 				},
 			},
@@ -487,6 +526,30 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 	]);
 
 	const tools = new Map<string, ToolHandler>();
+
+	// Governed delegation: the `delegate` operation is registered ONLY when a
+	// trusted registry is supplied. Its handler validates the model proposal and
+	// lets the dispatcher generate identity/authority/correlation/signature and
+	// perform the independently verified inbox write. The model never reaches
+	// any of those fields.
+	if (options.delegation) {
+		const dispatcher = new GovernedDelegationDispatcher({
+			caller: options.delegation.caller,
+			recipients: options.delegation.recipients,
+			identitySecret: options.identitySecret,
+			...(options.delegation.ttlMs ? { ttlMs: options.delegation.ttlMs } : {}),
+		});
+		operations.set("delegate", {
+			async run(params: unknown): Promise<unknown> {
+				const record = dispatcher.dispatch({ proposal: params });
+				return { delegation: record };
+			},
+		});
+	}
+
+	// Every registered operation (bash/read and, when enabled, delegate) must be
+	// present in the tool handler map — otherwise GovernedToolRuntime treats the
+	// call as "operation not allowlisted".
 	for (const [name, op] of operations) tools.set(name, (params) => op.run(params));
 
 	const policy = new MaatPolicyEngine([pilotPolicy]);
@@ -526,9 +589,7 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 				// D1 fix: the exported status MUST describe THIS attempt only. outcomesFor() is
 				// identity-scoped, so without filtering a denied/fenced attempt could surface a
 				// sibling attempt's attempt_succeeded. Bind strictly to stage.attemptId.
-				const mine = records.filter(
-					(record) => (record as { attemptId?: string }).attemptId === stage.attemptId,
-				);
+				const mine = records.filter((record) => (record as { attemptId?: string }).attemptId === stage.attemptId);
 				eoj = mine.map((record) => ({ kind: record.kind, hash: record.hash, sequence: record.sequence }));
 			} catch {
 				/* the EOJ is authoritative; a read failure leaves the status unexplained, never successful */
@@ -570,7 +631,11 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 		// 4. The handler never ran (release claimed, invocation failed before user
 		//    code). No effect is possible; the contained plane or the broker refused.
 		if (!context.handlerRan) {
-			return { ...base, status: "denied", basis: `handler_not_invoked:${context.brokerResult?.reason ?? stage.reason}` };
+			return {
+				...base,
+				status: "denied",
+				basis: `handler_not_invoked:${context.brokerResult?.reason ?? stage.reason}`,
+			};
 		}
 		// 5. The contained plane refused the operation AND the independent oracle
 		//    positively observed the intended path does not exist: containment
@@ -731,6 +796,7 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 		evidence,
 		journals: { reservation, outcome: outcomeJournal, layer },
 		stateRoot,
+		delegationEnabled: Boolean(options.delegation),
 		// Authority-only: present ONLY when a trusted reconciler was supplied, and
 		// never reachable through installInto() (see PilotReconciliationAuthority).
 		...(reconciliation ? { reconciliation } : {}),

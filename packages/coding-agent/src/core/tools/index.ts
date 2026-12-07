@@ -45,14 +45,15 @@ export {
 } from "./truncate.js";
 
 import type { AgentTool } from "@earendil-works/pi-agent-core";
+import { createDelegateToolDefinition } from "../../maat/delegate-tool.js";
 import type { ToolDefinition } from "../extensions/types.js";
-import { createIpythonToolDefinition, type IpythonToolOptions } from "./ipython.js";
 import { type BashToolOptions, createBashToolDefinition } from "./bash.js";
+import { createIpythonToolDefinition, type IpythonToolOptions } from "./ipython.js";
 import { createReadToolDefinition, type ReadToolOptions } from "./read.js";
 
 export type Tool = AgentTool<any>;
 export type ToolDef = ToolDefinition<any, any>;
-export type ToolName = "ipython" | "bash" | "read";
+export type ToolName = "ipython" | "bash" | "read" | "delegate";
 
 export interface ToolsOptions {
 	ipython?: IpythonToolOptions;
@@ -63,18 +64,25 @@ export interface ToolsOptions {
 	 * would be an ungoverned privileged file read.
 	 */
 	read?: ReadToolOptions | false;
+	/**
+	 * Include the governed delegation tool. Only set this for sessions whose
+	 * tool execution is routed through the mandatory broker: the tool carries no
+	 * dispatcher itself, so an unwrapped `delegate` fails closed and can never
+	 * acquire authority outside `tool.delegate`.
+	 */
+	delegate?: boolean;
 }
 
-export function createAllToolDefinitions(
-	cwd: string,
-	options?: ToolsOptions,
-): Record<string, ToolDef> {
+export function createAllToolDefinitions(cwd: string, options?: ToolsOptions): Record<string, ToolDef> {
 	const definitions: Record<string, ToolDef> = {
 		ipython: createIpythonToolDefinition(cwd, options?.ipython),
 		bash: createBashToolDefinition(cwd, options?.bash),
 	};
 	if (options?.read !== undefined && options.read !== false) {
 		definitions.read = createReadToolDefinition(cwd, options.read);
+	}
+	if (options?.delegate === true) {
+		definitions.delegate = createDelegateToolDefinition();
 	}
 	return definitions;
 }
