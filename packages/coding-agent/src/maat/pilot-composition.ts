@@ -31,10 +31,16 @@ import { createHash, randomBytes } from "node:crypto";
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
 import { isAbsolute as isAbsolutePath, resolve as resolvePath } from "node:path";
 import { promisify } from "node:util";
-import { ActionReservationJournal } from "../governance/action-reservation-journal.js";
+import {
+	ActionReservationJournal,
+	AUTHORIZATION_TERMINAL_CLASS,
+	type ReconciliationAuthorization,
+	type ReconciliationFinding,
+} from "../governance/action-reservation-journal.js";
 import { type BrokerRequest, type BrokerResult, SideEffectBroker } from "../governance/broker.js";
 import { ExecutionOutcomeJournal, type EojRecord } from "../governance/execution-outcome-journal.js";
 import { FileExecutionIntentJournal } from "../governance/execution-intent-journal.js";
+import { Reconciler } from "../governance/reconciliation.js";
 import {
 	GitMaatEvidenceLog,
 	GovernedToolRuntime,
@@ -113,6 +119,55 @@ export interface PilotCompositionOptions {
 	 * uncertain (`external_effect_unverified`), never success.
 	 */
 	effectIntents?: Record<string, (params: unknown) => PilotEffectIntent | undefined>;
+	/**
+	 * D10 reconciler authority (design §8.5, REV-1). Supplying it wires the
+	 * accepted `Reconciler` into the SAME outcome journal (attestationVerifier +
+	 * reconcilerAllowlist) so a reconciled append can close a fenced attempt
+	 * through the existing P8 `resolve` path. Absent => reconciliation stays
+	 * fail-closed exactly as before (no reconciler, no closure).
+	 *
+	 * The material lives ONLY in the trusted domain: it is never handed to the
+	 * model, the contained plane, or any tool installed into a session.
+	 */
+	reconciliation?: {
+		reconcilerId: string;
+		/** Explicit membership allowlist (must contain reconcilerId). */
+		allowlist: readonly string[];
+		/** D5/D10: held only by the reconciler; may never equal identitySecret. */
+		secret: string;
+	};
+}
+
+/** One authority-side reconciliation request (never reachable from model text). */
+export interface PilotReconcileRequest {
+	logicalIdentity: string;
+	attemptId: string;
+	finding: ReconciliationFinding;
+	authorization: ReconciliationAuthorization;
+	/** Receipt/pair hashes from the hardened evidence chain (distinct, non-empty). */
+	evidenceRefs: string[];
+}
+
+export interface PilotReconcileResult {
+	ok: boolean;
+	stage: "composition" | "mapping" | "write" | "resolve";
+	message?: string;
+	/** Terminal class implied by the authorization (§8.5). */
+	terminalClass?: string;
+	/** The EOJ `reconciled` line this request produced. */
+	eoj?: { sequence: number; hash: string };
+	/** Reservation closure outcome after a successful reconciled append. */
+	resolution?: "appended" | "duplicate" | "denied";
+}
+
+/**
+ * The reconciler's authority surface. Deliberately NOT part of `installInto`:
+ * a session/agent never receives it, so no model turn can reach closure.
+ */
+export interface PilotReconciliationAuthority {
+	readonly reconcilerId: string;
+	allowlisted(reconcilerId: string): boolean;
+	reconcile(request: PilotReconcileRequest): Promise<PilotReconcileResult>;
 }
 
 export interface PilotComposition {
@@ -130,6 +185,11 @@ export interface PilotComposition {
 	/** Last authoritative status asserted for an execution (undefined before any run). */
 	lastStatus?: PilotExecutionStatus;
 	statusFor(actionId: string): PilotExecutionStatus | undefined;
+	/**
+	 * D10 reconciler authority, present only when `options.reconciliation` was
+	 * supplied. Authority-only: it is never installed into a session.
+	 */
+	reconciliation?: PilotReconciliationAuthority;
 	installInto(session: { installGovernanceComposition: (cfg: { service: GovernedActionService; actorId: string; secret: string }, opts?: { authoritative?: boolean }) => void }): void;
 }
 
@@ -234,6 +294,12 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 	// journal + one shared outcome journal; the outcome journal is the ONLY place
 	// an execution outcome is asserted.
 	const reservation = new ActionReservationJournal({ path: `${stateRoot}/journals/stage2c-arj.jsonl` });
+	// D10 reconciler (optional). Declared before the EOJ because the EOJ's
+	// attestationVerifier IS the reconciler's verify(); the reconciler in turn
+	// holds the same EOJ. The indirection is deliberate: composition is the only
+	// place both exist, and neither exposes the other to a caller.
+	let reconciler: Reconciler | undefined;
+	const reconciliationOptions = options.reconciliation;
 	const outcomeJournal = new ExecutionOutcomeJournal({
 		path: `${stateRoot}/journals/stage2c-eoj.jsonl`,
 		reservation,
@@ -252,9 +318,115 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 			}
 			return true;
 		},
-		// No reconciliation actor is wired into the pilot: reconciled appends stay
-		// fail-closed here (reconciliation is a separate, isolated actor).
+		// D10: `reconciled` is refused unless a trusted attestationVerifier is wired
+		// AND the reconciler id is allowlisted. Both come from the trusted
+		// composition root; nothing here is reachable from model text.
+		...(reconciliationOptions
+			? {
+					attestationVerifier: async (input) => {
+						if (!reconciler) return false;
+						return reconciler.verify(input);
+					},
+					reconcilerAllowlist: [...reconciliationOptions.allowlist],
+				}
+			: {}),
 	});
+	let reconciliation: PilotReconciliationAuthority | undefined;
+	if (reconciliationOptions) {
+		const trusted = new Reconciler({
+			outcomeJournal,
+			reconcilerId: reconciliationOptions.reconcilerId,
+			allowlist: reconciliationOptions.allowlist,
+			reconciliationSecret: reconciliationOptions.secret,
+			// AT-07: the reconciler must hold no identity secret.
+			forbiddenIdentitySecret: options.identitySecret,
+		});
+		reconciler = trusted;
+		// The authority surface is TWO steps, always in this order:
+		//   1. the reconciler makes its ONE lawful write — the EOJ `reconciled`
+		//      line, which projects the matching outcome_ref index line into the
+		//      ARJ (appendOutcome -> projectToReservation);
+		//   2. only then does the reservation close, with the terminal class the
+		//      §8.5 table derives from the SAME authorization.
+		// No reconciler write => no resolve. A resolve with no projection is
+		// refused by the ARJ itself (I-2/I-11), so the ordering is enforced twice.
+		// D10 single-authority serialization. The composition IS the one D10
+		// reconciler, so its requests are ordered HERE rather than raced into the
+		// outcome journal: `appendOutcome` de-duplicates from a snapshot read
+		// BEFORE its own file lock, so two concurrent requests can both observe
+		// "not yet reconciled" and BOTH append a `reconciled` line (then both
+		// resolve). Chaining the requests through one promise makes every request
+		// after the first observe its predecessor's committed write and be refused
+		// honestly (already_reconciled): one authority, one winner, no duplicates.
+		let reconcileChain: Promise<unknown> = Promise.resolve();
+		const serializeReconcile = <T>(fn: () => Promise<T>): Promise<T> => {
+			const run = reconcileChain.then(fn, fn);
+			// The queue must never stay rejected: a failed request is reported to
+			// its own caller only, and later requests still run.
+			reconcileChain = run.then(
+				() => undefined,
+				() => undefined,
+			);
+			return run;
+		};
+		const performReconcile = async (request: PilotReconcileRequest): Promise<PilotReconcileResult> => {
+			if (!trusted.isAllowlisted(reconciliationOptions.reconcilerId)) {
+				return { ok: false, stage: "composition", message: "reconciler_id_not_allowlisted" };
+			}
+			const terminalClass = AUTHORIZATION_TERMINAL_CLASS[request.authorization];
+			const written = await trusted.reconcile({
+				logicalIdentity: request.logicalIdentity,
+				attemptId: request.attemptId,
+				finding: request.finding,
+				authorization: request.authorization,
+				evidenceRefs: [...request.evidenceRefs],
+			});
+			if (!written.ok) {
+				return { ok: false, stage: written.stage, message: written.message };
+			}
+			const record = written.eojResult.record;
+			const eoj = record ? { sequence: record.sequence, hash: record.hash } : undefined;
+			if (!terminalClass) {
+				// escalate_open: lawfully reconciled, deliberately NOT closed. The
+				// fence stands; only a human authority can re-reconcile.
+				return {
+					ok: true,
+					stage: "resolve",
+					message: "escalate_open: no terminal class, fence preserved",
+					eoj,
+				};
+			}
+			const resolved = await reservation.resolve({
+				logicalIdentity: request.logicalIdentity,
+				attemptId: request.attemptId,
+				terminalClass,
+			});
+			if (resolved.appended) {
+				return { ok: true, stage: "resolve", terminalClass, eoj, resolution: "appended" };
+			}
+			if (resolved.duplicate) {
+				return { ok: true, stage: "resolve", terminalClass, eoj, resolution: "duplicate" };
+			}
+			return {
+				ok: false,
+				stage: "resolve",
+				terminalClass,
+				eoj,
+				resolution: "denied",
+				message: `${resolved.reason ?? "resolve_denied"}: ${resolved.message ?? ""}`.trim(),
+			};
+		};
+		reconciliation = {
+			reconcilerId: reconciliationOptions.reconcilerId,
+			allowlisted(reconcilerId: string): boolean {
+				return trusted.isAllowlisted(reconcilerId);
+			},
+			reconcile(request: PilotReconcileRequest): Promise<PilotReconcileResult> {
+				// Serialized: exactly one reconciliation is in flight at a time.
+				return serializeReconcile(() => performReconcile(request));
+			},
+		};
+	}
 	const layer = new Stage2CGovernedExecutionLayer({
 		reservationJournal: reservation,
 		outcomeJournal,
@@ -559,6 +731,9 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 		evidence,
 		journals: { reservation, outcome: outcomeJournal, layer },
 		stateRoot,
+		// Authority-only: present ONLY when a trusted reconciler was supplied, and
+		// never reachable through installInto() (see PilotReconciliationAuthority).
+		...(reconciliation ? { reconciliation } : {}),
 		statusFor(actionId: string) {
 			return statuses.get(actionId);
 		},

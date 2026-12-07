@@ -659,13 +659,24 @@ export class ActionReservationJournal {
 				case "resolve": {
 					if (generation) {
 						if (record.terminalClass === "closed_absent_reauthorized") {
-							// attempt is terminal; generation reopens for a fresh attempt (design §8.4)
+							// The attempt IS terminal (its effect was proven absent by the
+							// attested reconciler) and the generation CLOSES with that class:
+							// `reserve` only re-opens an identity whose generation is closed
+							// AND terminal === "closed_absent_reauthorized" (see the
+							// `!generation.open` branch below), so exactly ONE fresh
+							// generation may follow. Leaving `open` true here would make the
+							// authorized retry resolve to `fence_active` and report the
+							// identity as `reserved_open` (contradicting stateFor §5 and
+							// reserve §3.4), which is precisely the state a reauthorized
+							// absence must not be in.
 							generation.leaseKind = undefined;
 							generation.leaseAttemptId = undefined;
 							generation.leaseEpoch = undefined;
 							generation.leaseTokenHash = undefined;
 							delete generation.abandonedAttemptId;
 							delete generation.abandonedEpoch;
+							generation.open = false;
+							generation.terminal = record.terminalClass;
 						} else {
 							generation.open = false;
 							generation.terminal = record.terminalClass;
