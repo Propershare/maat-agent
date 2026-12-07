@@ -28,9 +28,10 @@
  */
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
-import { isAbsolute as isAbsolutePath, resolve as resolvePath } from "node:path";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
+import { isAbsolute as isAbsolutePath, join as joinPath, resolve as resolvePath } from "node:path";
 import { promisify } from "node:util";
+import { assertObserveParams } from "../core/tools/observe.js";
 import {
 	ActionReservationJournal,
 	AUTHORIZATION_TERMINAL_CLASS,
@@ -159,6 +160,29 @@ export interface PilotCompositionOptions {
 		 */
 		deliveryTransport?: DelegationTransport;
 	};
+	/**
+	 * Governed observation transport (`tool.observe` -> broker action
+	 * `observe.exec`). Supplying it registers the `observe` operation and the
+	 * `tool.observe` policy allow rule; absent, an observe call fails closed as
+	 * "operation not allowlisted".
+	 *
+	 * The operation never runs anything itself: it hands the CLOSED structured
+	 * request {op,path,pattern?,range?} to the trusted broker over its AF_UNIX
+	 * socket via the root-owned broker client (execFile, no shell). The broker
+	 * owns path authority (root-owned /etc/maat/observe.json) and returns framed
+	 * untrusted source data plus a `kind: "observation"` record that can never
+	 * certify an effect.
+	 */
+	observe?: {
+		/** Trusted broker socket for THIS caller. */
+		socketPath: string;
+		/** File holding this caller's broker token (systemd LoadCredential `brokertoken`). */
+		tokenFile: string;
+		/** Root-owned broker client helper. */
+		clientPath?: string;
+		python?: string;
+		timeoutMs?: number;
+	};
 }
 
 /** One authority-side reconciliation request (never reachable from model text). */
@@ -207,6 +231,8 @@ export interface PilotComposition {
 	stateRoot: string;
 	/** True only when a trusted delegation registry was supplied. */
 	delegationEnabled: boolean;
+	/** True only when a governed observation transport was resolved/supplied. */
+	observeEnabled: boolean;
 	/** Last authoritative status asserted for an execution (undefined before any run). */
 	lastStatus?: PilotExecutionStatus;
 	statusFor(actionId: string): PilotExecutionStatus | undefined;
@@ -234,24 +260,57 @@ const pilotPolicyRules: MaatPolicyRule[] = [
 	{ id: "allow-read", when: { action: "tool.read" }, then: "allow", reason: "authorized contained read" },
 ];
 
-/** Policy for a composition; a `tool.delegate` allow rule exists only when delegation is wired. */
-function buildPilotPolicy(withDelegation: boolean): MaatPolicyDocument {
+/**
+ * Policy for a composition; a `tool.delegate` / `tool.observe` allow rule exists
+ * only when the corresponding operation is actually wired, so an unwired call
+ * can never be allowed by a stale rule.
+ */
+function buildPilotPolicy(withDelegation: boolean, withObserve: boolean): MaatPolicyDocument {
+	const conditional: MaatPolicyRule[] = [];
+	if (withDelegation) {
+		conditional.push({
+			id: "allow-delegate",
+			when: { action: "tool.delegate" },
+			// biome-ignore lint/suspicious/noThenProperty: `then` is the policy verdict field, not a thenable
+			then: "allow",
+			reason: "authorized governed delegation dispatch",
+		});
+	}
+	if (withObserve) {
+		conditional.push({
+			id: "allow-observe",
+			when: { action: "tool.observe" },
+			// biome-ignore lint/suspicious/noThenProperty: `then` is the policy verdict field, not a thenable
+			then: "allow",
+			reason: "authorized read-only governed observation",
+		});
+	}
 	return {
 		id: "maat-pilot-v1",
 		name: "Ma'at Pilot Policy",
 		version: "1",
-		rules: withDelegation
-			? [
-					...pilotPolicyRules,
-					{
-						id: "allow-delegate",
-						when: { action: "tool.delegate" },
-						// biome-ignore lint/suspicious/noThenProperty: `then` is the policy verdict field, not a thenable
-						then: "allow",
-						reason: "authorized governed delegation dispatch",
-					},
-				]
-			: [...pilotPolicyRules],
+		rules: [...pilotPolicyRules, ...conditional],
+	};
+}
+
+/**
+ * Default observation transport — BROKER ONLY, resolved from the caller's
+ * environment. Observation has no in-process implementation here: the request
+ * is executed by the trusted broker, which owns path authority and records the
+ * observation. Unconfigured => undefined => no `observe` operation exists
+ * (fail closed: the model never gets an ungoverned read path).
+ */
+function resolveObserveTransport(): PilotCompositionOptions["observe"] {
+	const socketPath = process.env.MAAT_BROKER_SOCKET?.trim();
+	const credentials = process.env.CREDENTIALS_DIRECTORY?.trim();
+	const tokenFile =
+		process.env.MAAT_BROKER_TOKEN_FILE?.trim() || (credentials ? joinPath(credentials, "brokertoken") : "");
+	if (!socketPath || !tokenFile || !existsSync(tokenFile)) return undefined;
+	return {
+		socketPath,
+		tokenFile,
+		...(process.env.MAAT_BROKER_CLIENT?.trim() ? { clientPath: process.env.MAAT_BROKER_CLIENT.trim() } : {}),
+		...(process.env.MAAT_BROKER_PYTHON?.trim() ? { python: process.env.MAAT_BROKER_PYTHON.trim() } : {}),
 	};
 }
 
@@ -330,7 +389,8 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 	mkdirSync(`${stateRoot}/journals`, { recursive: true });
 	mkdirSync(`${stateRoot}/evidence`, { recursive: true });
 
-	const pilotPolicy = buildPilotPolicy(Boolean(options.delegation));
+	const observeTransport = options.observe ?? resolveObserveTransport();
+	const pilotPolicy = buildPilotPolicy(Boolean(options.delegation), Boolean(observeTransport));
 
 	const evidence = new GitMaatEvidenceLog(`${stateRoot}/evidence/pilot-evidence.jsonl`);
 	const intentJournalPath = `${stateRoot}/journals/pilot-intent.jsonl`;
@@ -557,6 +617,78 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 			async run(params: unknown): Promise<unknown> {
 				const record = dispatcher.dispatch({ proposal: params });
 				return { delegation: record };
+			},
+		});
+	}
+
+	// Governed observation (`tool.observe`): registered ONLY when a trusted broker
+	// observation transport is available. The operation observes NOTHING by
+	// itself — it validates the closed schema (fail closed) and hands the
+	// structured request to the trusted broker over its AF_UNIX socket through the
+	// root-owned client (execFile, NO shell). Path authority, symlink refusal and
+	// the observation ledger live in the broker; the returned text is untrusted
+	// source data and the record is `kind: "observation"`, `certifiesEffect: false`.
+	if (observeTransport) {
+		const client = observeTransport.clientPath ?? "/usr/local/lib/maat/bin/broker-client.py";
+		const python = observeTransport.python ?? "python3";
+		const timeout = observeTransport.timeoutMs ?? 30_000;
+		operations.set("observe", {
+			async run(params: unknown): Promise<unknown> {
+				// Anything outside the closed schema is refused here as well as in the
+				// broker: a shell string, extra field or substitution cannot be expressed.
+				assertObserveParams(params);
+				const request: Record<string, unknown> = { op: params.op, path: params.path };
+				if (params.pattern !== undefined) request.pattern = params.pattern;
+				if (params.range !== undefined) request.range = [...params.range];
+				let stdout: string;
+				try {
+					const out = (await execFileAsync(
+						python,
+						[
+							client,
+							"--sock",
+							observeTransport.socketPath,
+							"--token-file",
+							observeTransport.tokenFile,
+							"--action",
+							"observe.exec",
+							"--payload",
+							JSON.stringify(request),
+						],
+						{ encoding: "utf8", timeout, maxBuffer: 4 * 1024 * 1024 },
+					)) as unknown as { stdout: string };
+					stdout = out.stdout;
+				} catch (error) {
+					// The broker/client did not complete: an infrastructure failure, never
+					// a completed observation and never an effect.
+					throw new Error(
+						`observe_failed: broker transport error: ${error instanceof Error ? error.message : String(error)}`,
+					);
+				}
+				let response: {
+					ok?: boolean;
+					error?: string;
+					detail?: string;
+					result?: { observation?: Record<string, unknown> };
+				};
+				try {
+					response = JSON.parse(stdout.trim().split("\n").pop() ?? "{}");
+				} catch {
+					throw new Error("observe_failed: broker returned unparseable output");
+				}
+				if (response.ok !== true) {
+					// A refusal is a DENIAL (nothing was observed), not a failed effect.
+					throw new Error(
+						`observe_denied: ${response.error ?? "unknown"}${response.detail ? ` (${response.detail})` : ""}`,
+					);
+				}
+				const observation = response.result?.observation;
+				// The broker must return a real observation record that certifies no
+				// effect. Anything else is refused: an observation is never an effect.
+				if (!observation || observation.kind !== "observation" || observation.certifiesEffect !== false) {
+					throw new Error("observe_denied: broker returned no observation record (certifiesEffect must be false)");
+				}
+				return { observation };
 			},
 		});
 	}
@@ -811,6 +943,7 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 		journals: { reservation, outcome: outcomeJournal, layer },
 		stateRoot,
 		delegationEnabled: Boolean(options.delegation),
+		observeEnabled: Boolean(observeTransport),
 		// Authority-only: present ONLY when a trusted reconciler was supplied, and
 		// never reachable through installInto() (see PilotReconciliationAuthority).
 		...(reconciliation ? { reconciliation } : {}),

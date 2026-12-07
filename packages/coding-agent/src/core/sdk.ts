@@ -359,6 +359,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				secret: string;
 				authoritative?: boolean;
 				delegation?: boolean;
+				observe?: boolean;
 		  }
 		| undefined;
 	let governanceInitError: string | undefined;
@@ -399,13 +400,28 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				secret: pilot.identitySecret,
 				authoritative: true,
 				delegation: pilot.delegationEnabled,
+				// The governed observation tool exists ONLY when the trusted
+				// composition registered the broker observation transport (it
+				// resolves the root-owned observe config, not model input).
+				observe: pilot.observeEnabled,
 			};
 			// Pilot exposes only the implemented governed execution + observation tools
 			// (bash, read). IPython stays in source but is not advertised to the
 			// authoritative pilot. `read` enters the same broker path, so the model can
 			// observe sources without bash stdout being withheld. `delegate` is added
-			// ONLY when a trusted delegation registry configured the operation.
-			initialActiveToolNames = ["bash", "read", ...(pilot.delegationEnabled ? ["delegate"] : [])];
+			// ONLY when a trusted delegation registry configured the operation;
+			// `observe` ONLY when the governed observation transport was registered.
+			initialActiveToolNames = [
+				"bash",
+				"read",
+				...(pilot.delegationEnabled ? ["delegate"] : []),
+				...(pilot.observeEnabled ? ["observe"] : []),
+			];
+			if (pilot.observeEnabled) {
+				const allowed = new Set(allowedToolNames ?? initialActiveToolNames);
+				allowed.add("observe");
+				allowedToolNames = [...allowed];
+			}
 			if (pilot.delegationEnabled) {
 				const allowed = new Set(allowedToolNames ?? initialActiveToolNames);
 				allowed.add("delegate");

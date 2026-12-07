@@ -8,13 +8,17 @@ import type { GovernedActionOutcome, GovernedActionService } from "./governed-ac
 /**
  * Authoritative, structured outcome of one governed execution.
  *
- * These five states are the ONLY vocabulary the tool layer reports. They are
+ * These states are the ONLY vocabulary the tool layer reports. They are
  * derived from the governed path (Stage 2C status/basis, broker denial, or the
  * service's own infrastructure failures) and are attached to the tool result
  * regardless of any narrative the model produced — model text can never promote
  * or override a status.
+ *
+ * `observed` exists so a completed OBSERVATION is never reported with the
+ * effect vocabulary: an observation proves the observation ran and produced
+ * output, and nothing about any external effect.
  */
-export type GovernanceExecutionStatus = "verified" | "unverified" | "denial" | "failure" | "uncertainty";
+export type GovernanceExecutionStatus = "verified" | "observed" | "unverified" | "denial" | "failure" | "uncertainty";
 
 /** Pilot/Stage 2C vocabulary that may prefix a governed reason (`<status>:<basis>`). */
 const PILOT_REASON_STATUSES = new Set(["effect_verified", "effect_unverified", "denied"]);
@@ -28,6 +32,12 @@ const INFRASTRUCTURE_FAILURE =
 
 /** Governance-boundary refusals that arrive as handler errors rather than broker denials. */
 const SCOPE_DENIAL = /^(resource outside authorized workspace|operation not allowlisted)/;
+
+/**
+ * Broker refusals of a governed OBSERVATION. They are denials (nothing was
+ * observed), never failures of an effect: no effect was ever in scope.
+ */
+const OBSERVE_DENIAL = /^observe_denied/;
 
 export interface GovernanceExecutionState {
 	status: GovernanceExecutionStatus;
@@ -86,6 +96,7 @@ export function deriveGovernanceExecutionStatus(input: {
 	}
 	if (INFRASTRUCTURE_FAILURE.test(reason)) return { status: "failure", basis };
 	if (SCOPE_DENIAL.test(reason)) return { status: "denial", basis };
+	if (OBSERVE_DENIAL.test(reason)) return { status: "denial", basis };
 	if (input.denied) return { status: "denial", basis };
 	return { status: "failure", basis };
 }
@@ -145,6 +156,12 @@ export interface BrokerAgentToolOptions {
 	description: string;
 	parameters: AgentTool["parameters"];
 	resource?: string;
+	/**
+	 * Observation-only operation (read-only, no external consequence). A
+	 * completed call is reported as `observed`, never `verified`, and the
+	 * authoritative state records that the result certifies no effect.
+	 */
+	observation?: boolean;
 }
 
 /** AgentTool that enters the mandatory GovernedActionService broker path. */
@@ -180,6 +197,16 @@ export function createBrokerAgentTool(options: BrokerAgentToolOptions): AgentToo
 				toolName: options.name,
 			};
 			const state = toState(result, context);
+			if (options.observation === true) {
+				// Observation vocabulary: a completed observation is `observed`; a
+				// refusal keeps its denial/uncertainty classification. It is NEVER
+				// promoted to `verified`, whatever the text says.
+				if (result.ok) {
+					state.status = "observed";
+					state.basis = state.basis ?? "observation_completed";
+				}
+				state.modelTextCertified = false;
+			}
 			if (!result.ok) {
 				// Structured, typed and authoritative: the status travels on the error so
 				// no caller parses prose, and the raw reason stays in the message so a

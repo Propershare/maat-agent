@@ -399,6 +399,8 @@ export interface AgentSessionConfig {
 		secret: string;
 		authoritative?: boolean;
 		delegation?: boolean;
+		/** True only when the trusted composition serves `tool.observe` (read-only). */
+		observe?: boolean;
 	};
 	/** When true, the session fails closed (zero tools) if governance is not installed (trusted config, not env). */
 	authoritativeGovernance?: boolean;
@@ -1204,6 +1206,7 @@ export class AgentSession {
 		actorId: string;
 		secret: string;
 		delegation?: boolean;
+		observe?: boolean;
 	};
 	/** When true, the session fails closed if the governance composition root is absent. */
 	public authoritativeGovernance = false;
@@ -1213,7 +1216,13 @@ export class AgentSession {
 	 * removal: after install it is locked (cannot be swapped or cleared).
 	 */
 	public installGovernanceComposition(
-		cfg: { service: GovernedActionService; actorId: string; secret: string; delegation?: boolean },
+		cfg: {
+			service: GovernedActionService;
+			actorId: string;
+			secret: string;
+			delegation?: boolean;
+			observe?: boolean;
+		},
 		opts?: { authoritative?: boolean },
 	): void {
 		if (this._governanceLocked) throw new Error("governance composition root already installed and locked");
@@ -1228,6 +1237,7 @@ export class AgentSession {
 			actorId: cfg.actorId,
 			secret: cfg.secret,
 			delegation: cfg.delegation === true,
+			observe: cfg.observe === true,
 		};
 		if (opts?.authoritative) this.authoritativeGovernance = true;
 		this._governanceLocked = true;
@@ -1288,6 +1298,7 @@ export class AgentSession {
 				actorId: config.governanceComposition.actorId,
 				secret: config.governanceComposition.secret,
 				delegation: config.governanceComposition.delegation === true,
+				observe: config.governanceComposition.observe === true,
 			};
 			if (config.governanceComposition.authoritative) this.authoritativeGovernance = true;
 			this._governanceLocked = true;
@@ -8995,6 +9006,9 @@ export class AgentSession {
 						description: tool.description,
 						parameters: tool.parameters,
 						resource: `tool:${name}`,
+						// The observation tool speaks the observation vocabulary:
+						// completed observation => `observed`, broker refusal => denial.
+						observation: name === "observe",
 					}),
 				);
 			}
@@ -9083,6 +9097,13 @@ export class AgentSession {
 				// through the composition's `tool.delegate` operation. Ungoverned or
 				// registry-less sessions never see it.
 				...(this._governanceService?.delegation === true ? { delegate: true } : {}),
+				// The `observe` definition exists ONLY in a governed session whose
+				// trusted composition registered the governed observation transport
+				// (`tool.observe` -> broker `observe.exec`). It carries no direct
+				// handler: the broker wraps it below, and the broker owns path
+				// authority (root-owned observe config), so a session without the
+				// transport never sees the tool at all.
+				...(this._governanceService?.observe === true ? { observe: true } : {}),
 			});
 		}
 

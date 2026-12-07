@@ -35,6 +35,27 @@ OPTION-A GOVERNED DELEGATION DELIVERY (actions `delegate.deliver` / `delegate.co
   inbox directories), and by the capability set (CAP_DAC_OVERRIDE + CAP_CHOWN,
   no others). `delegate.collect` is the symmetric read path for the result the
   recipient leaves in its OWN outbox.
+
+OPTION-B GOVERNED OBSERVATION (action `observe.exec`):
+  A read-only observation capability that is STRUCTURED, not a shell: the caller
+  supplies {op, path, pattern?, range?} where op is one of list|search|number|
+  count|stat. This process performs the whole operation IN-PROCESS (os.scandir /
+  os.open+os.read / re over decoded lines). There is:
+    - no shell string and no command line: nothing is parsed as a program,
+    - no subprocess and no executable name involved at all,
+    - no write path in this handler (no O_WRONLY/O_CREAT, no temp file, no
+      rename, no chmod) — a write attempt cannot be expressed by the schema,
+    - no network use (the broker unit is PrivateNetwork=yes, AF_UNIX only),
+    - path authority from a ROOT-OWNED config (MAAT_OBSERVE_FILE), per caller:
+      an absolute path under one of the caller's registered roots, resolved with
+      realpath == normpath (no symlink escape), and never under a protected
+      prefix (agent secrets, /etc/maat, journals, broker/gov state, other
+      agents' cells, /proc, /sys, /dev).
+  Every observation is recorded in an append-only ledger (actor, task/action
+  identity, authorized resource, op, exit status/code, output sha256, bytes,
+  provenance). An observation is an OBSERVATION: the response is tagged
+  `kind: "observation"` / `certifiesEffect: false` and can never assert an
+  effect. Source text is framed as untrusted data before it is returned.
 """
 import errno, fcntl, hashlib, hmac, json, os, pwd, grp, re, socket, socketserver, stat, sys, tempfile, time, uuid
 
@@ -60,6 +81,18 @@ DELEGATION_ACTORS = {"delegator": {"actorId", "ring", "capabilities"},
 CAPABILITIES = {"research", "development"}
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 CLOCK_SKEW_MS = 120_000
+
+# --- governed observation (Option B) surfacing --------------------------------
+OBSERVE_FILE = os.environ.get("MAAT_OBSERVE_FILE", "/etc/maat/observe.json")
+OBSERVE_LEDGER = os.path.join(ENV, "state", "observe-ledger.jsonl")
+OBSERVE_SCHEMA = "maat-observe/1"
+OBSERVE_OPS = ("list", "search", "number", "count", "stat")
+# The ONLY keys a caller may supply. Anything else is a schema violation, so a
+# shell string, an executable name or a redirect can never be smuggled through.
+OBSERVE_KEYS = {"op", "path", "pattern", "range", "maxBytes", "actionId", "correlationId"}
+OBSERVE_DEFAULT_MAX_OUTPUT = 16 * 1024
+OBSERVE_DEFAULT_MAX_FILE = 8 * 1024 * 1024
+OBSERVE_MAX_MATCHES = 500
 
 
 def load_tokens():
@@ -591,6 +624,400 @@ def handle_delegate_collect(ent, caller_id, payload):
             "body": data.decode("utf-8", "replace")}
 
 
+# ───────────────────────── observe.exec (governed observation) ───────────────
+def load_observe_config():
+    """Root-owned, non-group/world-writable observation authority."""
+    path = OBSERVE_FILE
+    _operator_owned(path)
+    with open(path, "rb") as f:
+        raw = f.read()
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        raise Denied("observe_config_invalid", "config is not valid JSON")
+    if not isinstance(doc, dict) or doc.get("schema") != OBSERVE_SCHEMA:
+        raise Denied("observe_config_invalid", f"schema must be {OBSERVE_SCHEMA}")
+    callers = doc.get("callers")
+    if not isinstance(callers, dict) or not callers:
+        raise Denied("observe_config_invalid", "no callers")
+    normalized = {}
+    for caller, ent in callers.items():
+        if not isinstance(ent, dict):
+            raise Denied("observe_config_invalid", f"caller {caller} is not an object")
+        actor = (ent.get("actor") or "").strip()
+        roots = ent.get("roots") or []
+        if not actor or not isinstance(roots, list) or not roots:
+            raise Denied("observe_config_invalid", f"caller {caller} needs actor+roots")
+        for root in roots:
+            if not isinstance(root, str) or not os.path.isabs(root):
+                raise Denied("observe_config_invalid", f"caller {caller} root not absolute")
+            if os.path.normpath(root) != root.rstrip("/"):
+                raise Denied("observe_config_invalid", f"caller {caller} root not normalized")
+        normalized[caller] = {"actor": actor, "roots": [r.rstrip("/") for r in roots]}
+    protected = doc.get("protectedPrefixes") or []
+    if not isinstance(protected, list) or not all(isinstance(p, str) and os.path.isabs(p) for p in protected):
+        raise Denied("observe_config_invalid", "protectedPrefixes must be absolute paths")
+    max_output = doc.get("maxOutputBytes", OBSERVE_DEFAULT_MAX_OUTPUT)
+    max_file = doc.get("maxFileBytes", OBSERVE_DEFAULT_MAX_FILE)
+    if not isinstance(max_output, int) or max_output < 1 or max_output > 1024 * 1024:
+        raise Denied("observe_config_invalid", "maxOutputBytes out of range")
+    if not isinstance(max_file, int) or max_file < 1 or max_file > 256 * 1024 * 1024:
+        raise Denied("observe_config_invalid", "maxFileBytes out of range")
+    return {
+        "path": path,
+        "sha256": sha256_bytes(raw),
+        "callers": normalized,
+        "protected": [p.rstrip("/") for p in protected],
+        "maxOutputBytes": max_output,
+        "maxFileBytes": max_file,
+    }
+
+
+def _under(path, prefix):
+    return path == prefix or path.startswith(prefix + "/")
+
+
+def authorize_observe_path(cfg, caller_id, raw):
+    """Resolve an observation target to an authorized, symlink-free absolute path.
+
+    Authority comes ONLY from the root-owned config: the caller's registered
+    roots, minus every protected prefix. Nothing here executes or writes.
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        raise Denied("schema_invalid", "path must be a non-empty string")
+    if "\x00" in raw or "\n" in raw or "\r" in raw:
+        raise Denied("path_invalid", "control characters are not accepted")
+    if not os.path.isabs(raw):
+        raise Denied("path_not_authorized", "path must be absolute")
+    parts = raw.split("/")
+    if any(seg == ".." for seg in parts):
+        raise Denied("path_not_authorized", "parent traversal is not accepted")
+    norm = os.path.normpath(raw)
+    ent = cfg["callers"].get(caller_id)
+    if not ent:
+        raise Denied("observer_unregistered", f"caller {caller_id!r} has no observation roots")
+    if not any(_under(norm, root) for root in ent["roots"]):
+        raise Denied("path_not_authorized", "path is outside the caller's observation roots")
+    for prefix in cfg["protected"]:
+        if _under(norm, prefix):
+            raise Denied("path_protected", "path is a protected resource")
+    # A symlink anywhere in the chain would let a root escape its cell: the
+    # configured root must be exactly what the kernel would open.
+    if os.path.realpath(norm) != norm:
+        raise Denied("path_not_authorized", "path resolves elsewhere (symlink substitution)")
+    return norm
+
+
+def _read_regular(path, max_file):
+    """Read a regular file read-only. No write flag, no create, no follow."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        raise Denied("not_found", "no such file")
+    except IsADirectoryError:
+        raise Denied("not_a_file", "path is a directory")
+    except OSError as e:
+        raise Denied("open_failed", e.__class__.__name__)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise Denied("not_a_file", "path is not a regular file")
+        if st.st_size > max_file:
+            raise Denied("file_too_large", f"{st.st_size} > {max_file}")
+        chunks = []
+        remaining = max_file + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _decode_text(data):
+    return data.decode("utf-8", "replace")
+
+
+def _compile_pattern(pattern):
+    if pattern is None:
+        return None
+    if not isinstance(pattern, str) or not pattern:
+        raise Denied("schema_invalid", "pattern must be a non-empty string")
+    if len(pattern) > 200:
+        raise Denied("schema_invalid", "pattern too long")
+    try:
+        return re.compile(pattern)
+    except re.error as e:
+        raise Denied("schema_invalid", f"pattern is not a valid regex: {e}")
+
+
+def _parse_range(value, line_count):
+    if value is None:
+        return 1, line_count
+    if (not isinstance(value, list) or len(value) != 2
+            or not all(isinstance(v, int) and not isinstance(v, bool) for v in value)):
+        raise Denied("schema_invalid", "range must be [start, end] integers")
+    start, end = value
+    if start < 1 or end < start:
+        raise Denied("schema_invalid", "range must satisfy 1 <= start <= end")
+    return start, min(end, line_count)
+
+
+def _observation_record(rec):
+    """Append-only, fsync'd observation record (never an effect record)."""
+    os.makedirs(os.path.dirname(OBSERVE_LEDGER), exist_ok=True)
+    line = json.dumps(rec, sort_keys=True) + "\n"
+    fd = os.open(OBSERVE_LEDGER, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.write(fd, line.encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _neutralize_fence_markers(text):
+    """Defang fence-marker literals appearing INSIDE observed source bytes.
+
+    The wrapper added by _frame is the only genuine boundary. Source content
+    that embeds a header or trailer literal must not be able to close the
+    frame early so the bytes after it read as trusted text.
+    """
+    for marker, defanged in (("<<<END-UNTRUSTED-SOURCE-DATA", "<<<ESCAPED-END-UNTRUSTED-SOURCE-DATA"),
+                             ("<<<UNTRUSTED-SOURCE-DATA", "<<<ESCAPED-UNTRUSTED-SOURCE-DATA")):
+        text = text.replace(marker, defanged)
+    return text
+
+
+def _frame(text, resource, op, sha):
+    """Label source bytes as untrusted DATA before they reach the model."""
+    return (f"<<<UNTRUSTED-SOURCE-DATA op={op} resource={resource} sha256={sha}>>>\n"
+            f"{_neutralize_fence_markers(text)}\n<<<END-UNTRUSTED-SOURCE-DATA>>>")
+
+
+def execute_observe(cfg, caller_id, actor, req):
+    """Perform ONE read-only observation. Returns (stdout_bytes, facts)."""
+    op = req.get("op")
+    if op not in OBSERVE_OPS:
+        raise Denied("schema_invalid", f"op must be one of {list(OBSERVE_OPS)}")
+    resource = authorize_observe_path(cfg, caller_id, req.get("path"))
+    pattern = _compile_pattern(req.get("pattern"))
+    if op == "search" and pattern is None:
+        raise Denied("schema_invalid", "search requires a pattern")
+    if op in ("list", "stat") and req.get("range") is not None:
+        raise Denied("schema_invalid", f"{op} does not accept range")
+    facts = {"resource": resource, "op": op, "pattern": req.get("pattern"), "range": req.get("range")}
+
+    if op == "list":
+        try:
+            st = os.stat(resource, follow_symlinks=False)
+        except FileNotFoundError:
+            raise Denied("not_found", "no such directory")
+        if not stat.S_ISDIR(st.st_mode):
+            raise Denied("not_a_directory", "list requires a directory")
+        rows = []
+        with os.scandir(resource) as it:
+            for entry in sorted(it, key=lambda e: e.name):
+                if pattern is not None and not pattern.search(entry.name):
+                    continue
+                try:
+                    if entry.is_symlink():
+                        kind, size = "link", 0
+                    elif entry.is_dir(follow_symlinks=False):
+                        kind, size = "dir", 0
+                    elif entry.is_file(follow_symlinks=False):
+                        kind, size = "file", entry.stat(follow_symlinks=False).st_size
+                    else:
+                        kind, size = "other", 0
+                except OSError:
+                    kind, size = "unknown", 0
+                rows.append(f"{entry.name}\t{kind}\t{size}")
+        facts["entries"] = len(rows)
+        text = "\n".join(rows)
+    elif op == "stat":
+        try:
+            st = os.stat(resource, follow_symlinks=False)
+        except FileNotFoundError:
+            raise Denied("not_found", "no such path")
+        kind = ("dir" if stat.S_ISDIR(st.st_mode) else "file" if stat.S_ISREG(st.st_mode)
+                else "link" if stat.S_ISLNK(st.st_mode) else "other")
+        digest = None
+        if kind == "file":
+            try:
+                digest = sha256_bytes(_read_regular(resource, cfg["maxFileBytes"]))
+            except Denied as d:
+                digest = None
+                facts["sha256Skipped"] = d.code
+        text = "\n".join([
+            f"path\t{resource}", f"type\t{kind}",
+            f"size\t{st.st_size}", f"mode\t{oct(stat.S_IMODE(st.st_mode))}",
+            f"uid\t{st.st_uid}", f"gid\t{st.st_gid}",
+            f"mtime\t{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(st.st_mtime))}",
+            f"sha256\t{digest or 'n/a'}",
+        ])
+        facts["sha256"] = digest
+    else:
+        data = _read_regular(resource, cfg["maxFileBytes"])
+        text_in = _decode_text(data)
+        lines = text_in.splitlines()
+        facts["lines"] = len(lines)
+        if op == "count":
+            if pattern is None:
+                n = len(lines)
+            else:
+                matcher = pattern
+                n = sum(1 for by_line in lines if matcher.search(by_line))
+            facts["count"] = n
+            text = str(n)
+        elif op == "number":
+            start, end = _parse_range(req.get("range"), len(lines))
+            picked = [(i, lines[i - 1]) for i in range(start, min(end, len(lines)) + 1)]
+            facts["range"] = [start, end]
+            text = "\n".join(f"{i}\t{line}" for i, line in picked)
+        else:  # search
+            matches = [(i, line) for i, line in enumerate(lines, start=1) if pattern.search(line)]
+            facts["matches"] = len(matches)
+            capped = matches[:OBSERVE_MAX_MATCHES]
+            facts["returned"] = len(capped)
+            text = "\n".join(f"{i}\t{line}" for i, line in capped)
+    return text.encode("utf-8"), facts
+
+
+def handle_observe(ent, caller_id, payload):
+    """Validate, authorize, observe in-process, record, return untrusted data."""
+    if isinstance(payload, str):
+        try:
+            req = json.loads(payload)
+        except ValueError:
+            raise Denied("schema_invalid", "payload is not valid JSON")
+    else:
+        req = payload
+    if not isinstance(req, dict):
+        raise Denied("schema_invalid", "payload must be a JSON object")
+    unknown = set(req) - OBSERVE_KEYS
+    if unknown:
+        raise Denied("schema_invalid", f"unexpected keys: {sorted(unknown)}")
+    # Task/action identity is carried through (never invented here).
+    action_id = req.get("actionId")
+    correlation_id = req.get("correlationId")
+    for field, value in (("actionId", action_id), ("correlationId", correlation_id)):
+        if value is not None and not isinstance(value, str):
+            raise Denied("schema_invalid", f"{field} must be a string or null")
+
+    cfg = load_observe_config()
+    actor = (ent.get("actor") or cfg["callers"].get(caller_id, {}).get("actor") or "").strip()
+    if not actor:
+        raise Denied("caller_unbound", "token entry declares no actor")
+    declared = (cfg["callers"].get(caller_id) or {}).get("actor")
+    if not declared or actor != declared:
+        raise Denied("caller_unbound", "token actor is not the configured observation actor")
+
+    base = {
+        "kind": "observation",
+        "action": "observe.exec",
+        "certifiesEffect": False,
+        "caller": caller_id,
+        "actor": actor,
+        "actionId": action_id,
+        "correlationId": correlation_id,
+        "op": req.get("op"),
+        "requestedResource": req.get("path"),
+    }
+    try:
+        raw, facts = execute_observe(cfg, caller_id, actor, req)
+    except Denied as d:
+        rec = {
+            **base, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "observationId": str(uuid.uuid4()),
+            "authorizedResource": None, "op": req.get("op"),
+            "exitStatus": "denied", "exitCode": 1, "deniedCode": d.code,
+            "deniedDetail": d.detail, "outputSha256": None, "bytes": 0,
+            "provenance": _observe_provenance(cfg),
+        }
+        try:
+            _observation_record(rec)
+        except OSError:
+            pass
+        raise
+
+    cap = cfg["maxOutputBytes"]
+    requested_cap = req.get("maxBytes")
+    if isinstance(requested_cap, int) and not isinstance(requested_cap, bool) and requested_cap > 0:
+        cap = min(cap, requested_cap)
+    truncated = len(raw) > cap
+    if truncated:
+        # Truncate on a line boundary inside the cap when possible.
+        cut = raw[:cap]
+        nl = cut.rfind(b"\n")
+        raw = cut[: nl + 1] if nl > 0 else cut
+    sha = sha256_bytes(raw)
+    text = _decode_text(raw)
+    framed = _frame(text, facts["resource"], facts["op"], sha)
+    observation_id = str(uuid.uuid4())
+    provenance = _observe_provenance(cfg)
+    rec = {
+        **base, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "observationId": observation_id,
+        "authorizedResource": facts["resource"], "op": facts["op"],
+        "exitStatus": "ok", "exitCode": 0,
+        "outputSha256": sha, "bytes": len(raw),
+        "truncated": truncated, "outputCapBytes": cap,
+        "pattern": facts.get("pattern"), "range": facts.get("range"),
+        "provenance": provenance,
+    }
+    for key in ("entries", "lines", "count", "matches", "returned", "sha256", "sha256Skipped"):
+        if key in facts:
+            rec[key] = facts[key]
+    _observation_record(rec)
+    log({"event": "observe", "caller": caller_id, "actor": actor, "op": facts["op"],
+         "resource": facts["resource"], "bytes": len(raw), "sha256": sha,
+         "observationId": observation_id})
+    return {
+        "observation": {
+            "observationId": observation_id,
+            "kind": "observation",
+            "certifiesEffect": False,
+            "actor": actor,
+            "caller": caller_id,
+            "action": "observe.exec",
+            "actionId": action_id,
+            "correlationId": correlation_id,
+            "op": facts["op"],
+            "resource": facts["resource"],
+            "exitStatus": "ok",
+            "exitCode": 0,
+            "bytes": len(raw),
+            "outputSha256": sha,
+            "truncated": truncated,
+            "truncation": "line_boundary" if truncated else "none",
+            "outputCapBytes": cap,
+            "contentTrust": "untrusted_source_data",
+            "facts": {k: facts[k] for k in ("entries", "lines", "count", "matches",
+                                            "returned", "sha256", "sha256Skipped",
+                                            "range") if k in facts},
+            "provenance": provenance,
+            "framed": framed,
+            "text": text,
+        }
+    }
+
+
+def _observe_provenance(cfg):
+    return {
+        "brokerPid": os.getpid(),
+        "socket": SOCK,
+        "brokerUid": os.getuid(),
+        "config": cfg["path"],
+        "configSha256": cfg["sha256"],
+        "ledger": OBSERVE_LEDGER,
+        "authority": "root-owned observation config",
+        "worker": "in-process read-only (no shell, no subprocess)",
+    }
+
+
 # ───────────────────────── dispatcher ────────────────────────────────────────
 def handle(req):
     tokens = load_tokens()
@@ -621,6 +1048,10 @@ def handle(req):
             res = handle_delegate_deliver(ent, caller, payload)
         elif action == "delegate.collect":
             res = handle_delegate_collect(ent, caller, payload)
+        elif action == "observe.exec":
+            # Read-only, in-process, structured observation. Never an effect:
+            # returns framed untrusted source data plus the observation record.
+            res = handle_observe(ent, caller, payload)
         else:
             return {"ok": False, "error": "no_such_effector"}
     except Denied as d:
