@@ -92,6 +92,36 @@ const WRITE_DENIAL = /^write_denied/;
  */
 const WRITE_UNVERIFIED = /^write_unverified/;
 
+/**
+ * A governed WRITE whose AUTHORIZATION step was refused (`authorize_refused:<code>`).
+ *
+ * The broker (or the composition, before it ever asked the broker) refused to
+ * mint the single-use authorization, so no byte was ever released: the handler
+ * did not place anything. That is a DENIAL — the same zero-effect family as
+ * `write_denied` — and it is never a success of any kind.
+ */
+const WRITE_AUTHORIZE_REFUSED = /^(?:denied:)?authorize_refused(?::|$)/;
+
+/**
+ * A governed WRITE that got PAST authorization and could then not be PROVEN:
+ *
+ *   `local_write_failed:<code>`  the local placement refused or failed (a
+ *                                destination substituted after authorization,
+ *                                a digest mismatch, an I/O error, or the
+ *                                artifact could not be re-observed at all),
+ *   `settlement_mismatch`        the broker's single-use burn record did not
+ *                                describe the authorization it burned,
+ *   `artifact_mismatch`          the independent re-read of the artifact did
+ *                                not match the authorized facts.
+ *
+ * All three mean ONE thing: the CONSEQUENCE COULD NOT BE ESTABLISHED. It does
+ * NOT mean the write succeeded, and it does NOT mean it was refused — the bytes
+ * may well be on disk. So they map to `uncertainty`, with the reported basis
+ * (`local_write_failed:<code>`, `settlement_mismatch`, `artifact_mismatch`) kept
+ * verbatim so the exact failing stage stays visible in the fence.
+ */
+const WRITE_STAGE_UNPROVEN = /^(?:effect_unverified:)?(?:local_write_failed:|settlement_mismatch$|artifact_mismatch$)/;
+
 export interface GovernanceExecutionState {
 	status: GovernanceExecutionStatus;
 	/** Raw governed reason. Never model text, never a success claim by itself. */
@@ -123,6 +153,10 @@ function splitPilotReason(reason: string): { status?: string; basis?: string } {
  *   1. an ok result is `verified` — the governed path only returns ok after the
  *      independent oracle committed the effect;
  *   2. an explicit pilot status wins over text heuristics;
+ *   2b. a governed WRITE names its own stage: `authorize_refused:*` is a denial
+ *      (nothing was placed) and `local_write_failed:*` / `settlement_mismatch` /
+ *      `artifact_mismatch` are `uncertainty` (the consequence could not be
+ *      established). Neither is ever a success;
  *   3. `effect_unverified` splits into `unverified` (the oracle positively
  *      refuted the declared consequence) and `uncertainty` (outcome unknown or
  *      not committed);
@@ -144,6 +178,22 @@ export function deriveGovernanceExecutionStatus(input: {
 
 	if (input.ok) return { status: "verified", basis };
 	if (pilotStatus === "effect_verified") return { status: "verified", basis };
+	// 2b. A governed WRITE reports its OWN failing stage, and that stage — never
+	//     the message text and never model prose — decides between the two
+	//     honest answers:
+	//       authorize_refused:<code>     -> DENIAL. Nothing was placed: no
+	//                                       authorization was released.
+	//       local_write_failed:<code>    -> UNCERTAINTY. Bytes may be on disk;
+	//       settlement_mismatch             the consequence could not be
+	//       artifact_mismatch               established (it is NOT success).
+	//     Both keep the reported basis verbatim, so the fence still names the
+	//     exact stage/code that failed. Neither is ever `verified`.
+	if (WRITE_AUTHORIZE_REFUSED.test(reason) || (basis !== undefined && WRITE_AUTHORIZE_REFUSED.test(basis))) {
+		return { status: "denial", basis };
+	}
+	if (WRITE_STAGE_UNPROVEN.test(reason) || (basis !== undefined && WRITE_STAGE_UNPROVEN.test(basis))) {
+		return { status: "uncertainty", basis };
+	}
 	if (pilotStatus === "denied") return { status: "denial", basis };
 	// PRE-EXECUTION refusal: no trusted declaration authorized the effect, so the
 	// handler never ran. It is a denial (nothing happened), but its basis keeps the

@@ -34,7 +34,7 @@ import { promisify } from "node:util";
 import { assertCollectParams, COLLECT_STATES } from "../core/tools/collect.js";
 import { assertMemoryParams } from "../core/tools/memory.js";
 import { assertObserveParams } from "../core/tools/observe.js";
-import { assertWriteFileParams } from "../core/tools/write-file.js";
+import { assertWriteFileParams, executeGovernedWriteFile, GovernedWriteFileError } from "../core/tools/write-file.js";
 import {
 	ActionReservationJournal,
 	AUTHORIZATION_TERMINAL_CLASS,
@@ -75,6 +75,7 @@ import {
 	sha256Text,
 	verifyPilotEffect,
 } from "./pilot-effect-verification.js";
+import type { WriteAuthorizationAuthority } from "./write-authorization.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -368,6 +369,25 @@ export interface PilotCompositionOptions {
 		 * closes uncertain (fail closed), never "verified".
 		 */
 		owner?: { uid?: number; name?: string };
+		/**
+		 * TRUSTED verification authority for the broker's signed authorization:
+		 * this agent's broker caller id + agent id (the exact pair the root-owned
+		 * write policy declares), the caller's EXISTING `{callerId}.identity`
+		 * secret material the broker signs with (`$MAAT_AGENT_SECRETS_DIR`), and
+		 * the state dir that holds the persisted single-use claim set and the
+		 * observed execution generation. Never model-reachable. Absent => no
+		 * authorization can be verified, so the governed write refuses.
+		 */
+		authority?: {
+			/** Broker caller id this agent's token is registered as. */
+			callerId: string;
+			/** Agent id as the root-owned write policy declares it. */
+			agentId: string;
+			/** Secret file; defaults to `$MAAT_AGENT_SECRETS_DIR/<callerId>.identity`. */
+			secretFile?: string;
+			/** Claim/generation state; defaults to `<stateRoot>/write-authority`. */
+			stateDir?: string;
+		};
 	};
 }
 
@@ -445,11 +465,12 @@ interface Operation {
 	/**
 	 * Invoke the operation. `meta` carries the TRUSTED request identity for
 	 * operations that need it (currently only `write_file`, which forwards the
-	 * actionId so the broker's ledger can make one actionId exactly one write).
-	 * It is never derived from model text: the brokerClient supplies it from the
-	 * signed request binding.
+	 * actionId so the broker's ledger can make one actionId exactly one write,
+	 * and the Stage 2C attemptId so ONE attempt is ONE authorization). It is
+	 * never derived from model text: the brokerClient supplies it from the
+	 * signed request binding and the Stage 2C lifecycle.
 	 */
-	run(params: unknown, meta?: { actionId?: string; correlationId?: string }): Promise<unknown>;
+	run(params: unknown, meta?: { actionId?: string; correlationId?: string; attemptId?: string }): Promise<unknown>;
 }
 
 const pilotPolicyRules: MaatPolicyRule[] = [
@@ -616,6 +637,33 @@ function statOwnerUid(path: string): number | undefined {
 	} catch {
 		return undefined;
 	}
+}
+
+/**
+ * TRUSTED verification authority for one governed write, or undefined.
+ *
+ * The caller/agent pair must be declared by the trusted transport (it is the
+ * pair the root-owned write policy declares — the composition cannot derive it
+ * from model text or from the broker response it is about to verify). The
+ * secret file is the caller's EXISTING `{caller}.identity` material: the same
+ * file the broker signs with, no new key store. The state dir holds the
+ * persisted single-use claim set.
+ *
+ * Undefined => the operation refuses (`authorize_refused:authority_not_configured`)
+ * rather than writing something it cannot verify.
+ */
+function resolveWriteAuthority(
+	transport: NonNullable<PilotCompositionOptions["writeFile"]>,
+	stateRoot: string,
+): WriteAuthorizationAuthority | undefined {
+	const configured = transport.authority;
+	if (!configured?.callerId?.trim() || !configured?.agentId?.trim()) return undefined;
+	return {
+		callerId: configured.callerId,
+		agentId: configured.agentId,
+		...(configured.secretFile ? { secretFile: configured.secretFile } : {}),
+		stateDir: configured.stateDir ?? joinPath(stateRoot, "write-authority"),
+	};
 }
 
 function assertWithinWorkspace(workspace: string, target: string): string {
@@ -1259,25 +1307,68 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 		});
 	}
 
-	// Governed file authorship (`tool.write_file`): registered ONLY when a
-	// trusted broker write transport is available AND the operator opted this
-	// agent in (MAAT_WRITE_GOVERNED=1, or an explicit writeFile transport).
-	// The operation writes NOTHING itself: it validates the CLOSED schema,
-	// resolves the SAME canonical destination the broker will use under this
-	// caller's authorized workspace, and hands the broker
-	// `{op:"write", path, content, overwrite?}` (plus the trusted actionId for
-	// idempotency) through the root-owned client (execFile, NO shell). Path
-	// authority (root-owned /etc/maat/write-policy.json), the atomic
-	// temp+fsync+rename and the independent re-read all live in the broker. The
-	// record is `kind: "file_write"` with `certifiesEffect: false` and
-	// `contentCorrectnessCertified: false`: the bytes were placed and re-read —
-	// nothing is claimed about whether the content is correct.
+	// Governed file authorship (`tool.write_file`) — OPTION B: the broker
+	// AUTHORIZES, the agent plane WRITES.
+	//
+	// Registered ONLY when a trusted broker write transport is available AND the
+	// operator opted this agent in (MAAT_WRITE_GOVERNED=1, or an explicit
+	// writeFile transport). The operation performs the ENTIRE consequence in ONE
+	// governed attempt, in this order:
+	//
+	//   1. `write_authorize` -> the broker mints a SINGLE-USE, HMAC-signed
+	//      authorization bound to agent id + uid, canonical destination, the
+	//      destination signature seen at authorization time, content sha256 +
+	//      byte count, overwrite semantics, mode, policy version/sha256, the
+	//      execution generation, the attemptId and a short expiry. The broker
+	//      performs NO write and holds no capability it did not already have.
+	//   2. `verifyWriteAuthorization` -> this process proves the authorization
+	//      is for THIS caller, THIS agent and THIS uid (SO_PEERCRED / getuid),
+	//      covers THESE exact bytes, is unexpired, belongs to a current
+	//      generation, and claims it single-use (atomic persisted claim).
+	//   3. `performAuthorizedWrite` -> this process writes under its OWN uid: a
+	//      dirfd chain walk from `/` with O_DIRECTORY|O_NOFOLLOW, a temp file in
+	//      the SAME directory, exact bytes, fsync, re-hash against the authorized
+	//      digest, destination signature re-check, atomic link-no-replace when
+	//      creating or a rename of the exact authorized object when replacing,
+	//      then fsync(dir).
+	//   4. `reobserveWrittenArtifact` -> a FRESH walk and O_NOFOLLOW open re-read
+	//      sha256/bytes/mode/uid/nlink. The settlement facts come from HERE,
+	//      never from the writer's claim.
+	//   5. `write_settle` -> burn the authorization exactly once with those
+	//      OBSERVED facts. The broker records `certifiesEffect: false` and
+	//      `verifiedBy: null`: it observed no disk, so settling verifies nothing.
+	//
+	// Every failure is thrown with its stage, so `classify` can name it: an
+	// authorization refusal is a DENIAL (nothing was written), while a local
+	// write failure or a settlement/artifact mismatch is UNCERTAINTY — never a
+	// completed write and never a success claim.
 	if (writeTransport) {
 		const client = writeTransport.clientPath ?? "/usr/local/lib/maat/bin/broker-client.py";
 		const python = writeTransport.python ?? "python3";
 		const timeout = writeTransport.timeoutMs ?? 60_000;
+		const authority = resolveWriteAuthority(writeTransport, stateRoot);
+		// ONE broker call: the raw response line, never `JSON.parse`d here — the
+		// authorization carries a nanosecond `mtimeNs` that a double cannot hold.
+		const callBroker = async (action: string, payload: Record<string, unknown>): Promise<string> => {
+			const out = (await execFileAsync(
+				python,
+				[
+					client,
+					"--sock",
+					writeTransport.socketPath,
+					"--token-file",
+					writeTransport.tokenFile,
+					"--action",
+					action,
+					"--payload",
+					JSON.stringify(payload),
+				],
+				{ encoding: "utf8", timeout, maxBuffer: 8 * 1024 * 1024 },
+			)) as unknown as { stdout: string };
+			return out.stdout;
+		};
 		operations.set("write_file", {
-			async run(params: unknown, meta): Promise<unknown> {
+			async run(params, meta): Promise<unknown> {
 				// Anything outside the closed schema is refused here as well as in
 				// the broker: no uid, mode, owner, agent, signature or command can
 				// be expressed.
@@ -1287,89 +1378,39 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 				// destination rather than two spellings of it.
 				const canonical = canonicalWritePath(options.workspace, params.path);
 				if (!canonical) {
-					throw new Error("write_denied: destination is not a writable path inside the authorized workspace");
-				}
-				const content = params.content;
-				const sha = sha256Text(content);
-				const bytes = Buffer.byteLength(content, "utf8");
-				const request: Record<string, unknown> = { op: "write", path: canonical, content };
-				if (params.overwrite !== undefined) request.overwrite = params.overwrite;
-				// TRUSTED request identity (from the signed binding, never model
-				// input): one actionId is one write, even if the call is replayed.
-				if (meta?.actionId) request.actionId = meta.actionId;
-				if (meta?.correlationId) request.correlationId = meta.correlationId;
-				let stdout: string;
-				try {
-					const out = (await execFileAsync(
-						python,
-						[
-							client,
-							"--sock",
-							writeTransport.socketPath,
-							"--token-file",
-							writeTransport.tokenFile,
-							"--action",
-							"write_file",
-							"--payload",
-							JSON.stringify(request),
-						],
-						{ encoding: "utf8", timeout, maxBuffer: 8 * 1024 * 1024 },
-					)) as unknown as { stdout: string };
-					stdout = out.stdout;
-				} catch (error) {
-					// The broker/client did not complete: an infrastructure failure,
-					// never a completed write and never an effect.
-					throw new Error(
-						`write_failed: broker transport error: ${error instanceof Error ? error.message : String(error)}`,
+					throw new GovernedWriteFileError(
+						"authorize",
+						"path_not_authorized",
+						"destination is not a writable path inside the authorized workspace",
 					);
 				}
-				let response: {
-					ok?: boolean;
-					error?: string;
-					detail?: string;
-					result?: { write?: Record<string, unknown> };
-				};
-				try {
-					response = JSON.parse(stdout.trim().split("\n").pop() ?? "{}");
-				} catch {
-					throw new Error("write_failed: broker returned unparseable output");
-				}
-				if (response.ok !== true) {
-					// A refusal is a DENIAL: nothing was placed.
-					throw new Error(
-						`write_denied: ${response.error ?? "unknown"}${response.detail ? ` (${response.detail})` : ""}`,
+				if (!authority) {
+					// No trusted caller/agent identity => the authorization could
+					// not be verified, so nothing is even requested.
+					throw new GovernedWriteFileError(
+						"authorize",
+						"authority_not_configured",
+						"the write transport declares no caller/agent authority",
 					);
 				}
-				const write = response.result?.write;
-				// The broker must return a real file_write record that certifies NO
-				// effect and NO content correctness. Anything else is refused.
-				if (
-					!write ||
-					write.kind !== "file_write" ||
-					write.certifiesEffect !== false ||
-					write.contentCorrectnessCertified !== false
-				) {
-					throw new Error(
-						"write_denied: broker returned no file_write record (certifiesEffect and contentCorrectnessCertified must be false)",
+				const attemptId = meta?.attemptId;
+				if (!attemptId) {
+					throw new GovernedWriteFileError(
+						"authorize",
+						"attempt_id_unavailable",
+						"no trusted Stage 2C attempt id was bound to this write",
 					);
 				}
-				// CROSS-CHECKS against the consequence WE derived pre-release. A
-				// record naming another path, digest or byte count is not this
-				// write, whatever else it claims.
-				if (write.canonicalPath !== canonical) {
-					throw new Error("write_denied: broker canonical path does not match the authorized destination");
-				}
-				if (write.contentSha256 !== sha || write.bytes !== bytes) {
-					throw new Error("write_denied: broker content commitment does not match the authorized content");
-				}
-				const verification = write.verification as { verified?: unknown; sha256?: unknown } | undefined;
-				if (write.status !== "written" || verification?.verified !== true || verification.sha256 !== sha) {
-					// `written_unverified`: the bytes may be on disk but the broker's
-					// own independent re-read did NOT match. Never reported as a write.
-					throw new Error(
-						`write_unverified: broker artifact re-read did not confirm the authorized content (${String(write.status)})`,
-					);
-				}
+				const write = await executeGovernedWriteFile(
+					{ ...params, path: canonical },
+					{
+						broker: { call: (action, payload) => callBroker(action, payload) },
+						authority,
+						attemptId,
+						...(meta?.actionId ? { actionId: meta.actionId } : {}),
+						...(meta?.correlationId ? { correlationId: meta.correlationId } : {}),
+					},
+				);
 				return { write };
 			},
 		});
@@ -1404,6 +1445,8 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 		context: {
 			request: BrokerRequest;
 			handlerRan: boolean;
+			/** The handler's own failure, captured before the broker stringified it. */
+			handlerError?: unknown;
 			releaseClaimed: boolean;
 			brokerResult?: BrokerResult;
 			oracle?: EffectVerificationOutcome;
@@ -1466,6 +1509,26 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 				status: "denied",
 				basis: `handler_not_invoked:${context.brokerResult?.reason ?? stage.reason}`,
 			};
+		}
+		// 4b. The handler RAN and failed. A governed write names its own stage, and
+		//     that stage — never the failure text — decides the honest answer:
+		//       authorize         -> nothing was placed: a DENIAL, zero effect.
+		//       local_write       -> bytes may be on disk but unproven: uncertainty.
+		//       settlement        -> the single use was not burned: uncertainty.
+		//       artifact          -> the artifact did not re-observe: uncertainty.
+		//     None of these is ever a completed write, and none is a success.
+		if (context.handlerError instanceof GovernedWriteFileError) {
+			const failure = context.handlerError;
+			if (failure.stage === "authorize") {
+				return { ...base, status: "denied", basis: `authorize_refused:${failure.code}` };
+			}
+			if (failure.stage === "local_write") {
+				return { ...base, status: "effect_unverified", basis: `local_write_failed:${failure.code}` };
+			}
+			if (failure.stage === "settlement") {
+				return { ...base, status: "effect_unverified", basis: "settlement_mismatch" };
+			}
+			return { ...base, status: "effect_unverified", basis: "artifact_mismatch" };
 		}
 		// 5. The contained plane refused the operation AND the independent oracle
 		//    positively observed the intended path does not exist: containment
@@ -1613,6 +1676,7 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 
 			let releaseClaimed = false;
 			let handlerRan = false;
+			let handlerError: unknown;
 			let brokerResult: BrokerResult | undefined;
 			let oracle: EffectVerificationOutcome | undefined;
 
@@ -1625,7 +1689,24 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 					request,
 					() => {
 						handlerRan = true;
-						return op.run(request.params, { actionId: request.actionId, correlationId: request.correlationId });
+						// The TRUSTED attempt identity travels with the handler: the
+						// attemptId the Stage 2C layer minted for THIS attempt. The
+						// governed write binds it into the authorization request, so the
+						// broker's ledger and the local write can never describe two
+						// different attempts.
+						return op
+							.run(request.params, {
+								actionId: request.actionId,
+								correlationId: request.correlationId,
+								attemptId,
+							})
+							.catch((error: unknown) => {
+								// Capture BEFORE the broker reduces the failure to text: the
+								// STAGE a governed write reports is what decides denial vs
+								// uncertainty, and it must not be re-derived from a string.
+								handlerError = error;
+								throw error;
+							});
 					},
 					{
 						onReleaseClaimed: async () => {
@@ -1659,6 +1740,12 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 			const status = await classify(stage, {
 				request,
 				handlerRan,
+				// The handler's OWN failure, captured before the broker reduced it
+				// to text: the stage a governed write reports is what decides
+				// denial vs uncertainty, and it must not be re-derived from a
+				// string. Absent => the handler did not throw (or threw nothing
+				// inspectable).
+				...(handlerError !== undefined ? { handlerError } : {}),
 				releaseClaimed,
 				brokerResult,
 				oracle,

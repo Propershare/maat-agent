@@ -18,6 +18,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { createAllToolDefinitions, createReadTool } from "../src/core/tools/index.js";
 import {
 	deriveGovernanceExecutionStatus,
 	GovernanceExecutionError,
@@ -28,7 +29,6 @@ import {
 	DEFAULT_EFFECT_OWNER_NAME,
 	loadTrustedEffectIntents,
 } from "../src/maat/effect-intents.js";
-import { createAllToolDefinitions, createReadTool } from "../src/core/tools/index.js";
 
 const state = (status: GovernanceExecutionState["status"]): GovernanceExecutionState => ({
 	status,
@@ -42,8 +42,11 @@ const state = (status: GovernanceExecutionState["status"]): GovernanceExecutionS
 describe("Step D — five-state governance execution status", () => {
 	it("maps ok => verified", () => {
 		expect(
-			deriveGovernanceExecutionStatus({ ok: true, denied: false, reason: "executed once; effect independently verified" })
-				.status,
+			deriveGovernanceExecutionStatus({
+				ok: true,
+				denied: false,
+				reason: "executed once; effect independently verified",
+			}).status,
 		).toBe("verified");
 	});
 
@@ -66,9 +69,49 @@ describe("Step D — five-state governance execution status", () => {
 		}
 	});
 
+	it("maps a governed WRITE stage: a refused authorization is a denial, everything past it is uncertainty", () => {
+		// The AUTHORIZATION was refused, so no byte was ever released: a denial
+		// with zero effect, and the basis keeps the exact refusal code.
+		for (const basis of [
+			"authorize_refused:content_too_large",
+			"authorize_refused:overwrite_not_declared",
+			"authorize_refused:path_not_authorized",
+			"authorize_refused:authority_not_configured",
+		]) {
+			const denied = deriveGovernanceExecutionStatus({ ok: false, denied: true, reason: `denied:${basis}` });
+			expect(denied.status, basis).toBe("denial");
+			expect(denied.basis, basis).toBe(basis);
+		}
+		// Past authorization the bytes may be on disk but the consequence could
+		// not be established: uncertainty — never `unverified`, never `verified`.
+		for (const basis of [
+			"local_write_failed:write_destination_substituted",
+			"local_write_failed:write_digest_mismatch",
+			"settlement_mismatch",
+			"artifact_mismatch",
+		]) {
+			const uncertain = deriveGovernanceExecutionStatus({
+				ok: false,
+				denied: false,
+				reason: `effect_unverified:${basis}`,
+			});
+			expect(uncertain.status, basis).toBe("uncertainty");
+			// The fence keeps the exact failing stage/code visible.
+			expect(uncertain.basis, basis).toBe(basis);
+		}
+		// The legacy write bases still classify as before.
+		expect(
+			deriveGovernanceExecutionStatus({ ok: false, denied: true, reason: "write_denied:content_too_large" }).status,
+		).toBe("denial");
+		expect(
+			deriveGovernanceExecutionStatus({ ok: false, denied: false, reason: "write_unverified:artifact" }).status,
+		).toBe("uncertainty");
+	});
+
 	it("maps pilot denial and broker denials => denial", () => {
 		expect(
-			deriveGovernanceExecutionStatus({ ok: false, denied: true, reason: "denied:containment_denied_no_effect" }).status,
+			deriveGovernanceExecutionStatus({ ok: false, denied: true, reason: "denied:containment_denied_no_effect" })
+				.status,
 		).toBe("denial");
 		expect(deriveGovernanceExecutionStatus({ ok: false, denied: true, reason: "action_not_authorized" }).status).toBe(
 			"denial",
@@ -87,7 +130,8 @@ describe("Step D — five-state governance execution status", () => {
 
 	it("maps pre-effect infrastructure problems => failure", () => {
 		expect(
-			deriveGovernanceExecutionStatus({ ok: false, denied: true, reason: "Security broker unavailable: boom" }).status,
+			deriveGovernanceExecutionStatus({ ok: false, denied: true, reason: "Security broker unavailable: boom" })
+				.status,
 		).toBe("failure");
 		expect(
 			deriveGovernanceExecutionStatus({ ok: false, denied: true, reason: "Security broker is required" }).status,
