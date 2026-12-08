@@ -2144,6 +2144,32 @@ def load_write_policy():
         overwrite = ent.get("overwrite", False)
         if not isinstance(overwrite, bool):
             raise Denied("write_policy_invalid", f"{caller}.overwrite must be a boolean")
+        # PER-FILE overwrite exception. `overwrite` above is the caller-wide CAP and
+        # stays False (create-only) for everything; `overwritePaths` names the exact
+        # existing files this caller may replace. Every entry is validated HERE, at
+        # load, and fails closed: it must be an absolute, normalized path to a FILE
+        # strictly below one of the caller's OWN roots, with no traversal component,
+        # no duplicate, and never inside a protected prefix (checked below, once the
+        # protected list is known). Nothing about `overwrite: false` is relaxed.
+        raw_overwrite_paths = ent.get("overwritePaths", [])
+        if not isinstance(raw_overwrite_paths, list):
+            raise Denied("write_policy_invalid", f"{caller}.overwritePaths must be a list")
+        overwrite_paths = []
+        for entry in raw_overwrite_paths:
+            if not isinstance(entry, str) or not entry:
+                raise Denied("write_policy_invalid", f"{caller}.overwritePaths entries must be non-empty strings")
+            if not os.path.isabs(entry):
+                raise Denied("write_policy_invalid", f"{caller}.overwritePaths entry {entry!r} is not absolute")
+            if ".." in entry.split("/") or os.path.normpath(entry) != entry:
+                raise Denied("write_policy_invalid", f"{caller}.overwritePaths entry {entry!r} is not normalized")
+            if not any(_under(entry, root) and entry != root for root in norm_roots):
+                raise Denied(
+                    "write_policy_invalid",
+                    f"{caller}.overwritePaths entry {entry!r} is not a file below {caller}'s own write roots",
+                )
+            if entry in overwrite_paths:
+                raise Denied("write_policy_invalid", f"{caller}.overwritePaths has a duplicate entry: {entry}")
+            overwrite_paths.append(entry)
         mode = _write_mode(ent.get("mode"), default_mode, f"{caller}.mode")
         uid, gid = _write_owner(ent, caller)
         normalized[caller] = {
@@ -2153,6 +2179,7 @@ def load_write_policy():
             "maxBytes": max_bytes,
             "quotaBytes": quota,
             "overwrite": overwrite,
+            "overwritePaths": overwrite_paths,
             "mode": mode,
             "uid": uid,
             "gid": gid,
@@ -2162,6 +2189,16 @@ def load_write_policy():
         isinstance(p, str) and os.path.isabs(p) for p in protected
     ):
         raise Denied("write_policy_invalid", "protectedPrefixes must be absolute paths")
+    # An overwrite exception inside a protected prefix would be a privilege the
+    # policy is not allowed to grant at all — refuse the whole policy, by name.
+    for caller, ent_norm in normalized.items():
+        for entry in ent_norm["overwritePaths"]:
+            for prefix in tuple(WRITE_PROTECTED_BUILTIN) + tuple(p.rstrip("/") for p in protected):
+                if _under(entry, prefix):
+                    raise Denied(
+                        "write_policy_invalid",
+                        f"{caller}.overwritePaths entry {entry!r} is a protected resource ({prefix})",
+                    )
     return {
         "path": path,
         "sha256": sha256_bytes(raw),
@@ -2761,6 +2798,12 @@ def handle_write_authorize(ent, caller_id, payload, peer=None):
         # "create under a permissive policy" unambiguous instead of reporting
         # `overwrite: true` for a write that replaced nothing.
         permitted_overwrite = bool(ent_cfg["overwrite"])
+        # A per-file exception can only ever ADD the exact path the policy named,
+        # after authorize_write_path() has already refused traversal, symlinks,
+        # peer workspaces, builtin and policy protected prefixes. `overwrite: false`
+        # therefore still means create-only for every other destination.
+        if not permitted_overwrite and canonical in ent_cfg["overwritePaths"]:
+            permitted_overwrite = True
         if declared_overwrite is True and not permitted_overwrite:
             raise Denied(
                 "overwrite_not_permitted",
