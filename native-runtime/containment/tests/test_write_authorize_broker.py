@@ -27,6 +27,7 @@ Run: python3 native-runtime/containment/tests/test_write_authorize_broker.py
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import importlib.util
@@ -1072,6 +1073,315 @@ class TestOverwriteCap(WriteAuthorizeBase):
         self.assertIs(authz["overwriteDeclared"], False)
         self.assertIs(authz["overwritePermitted"], True)
         self.assertIs(authz["overwrite"], False)
+
+
+# ═══════════ 7b. exact-path overwrite allowlist (`overwritePaths`) ═══════════
+class TestOverwritePathsAllowlist(WriteAuthorizeBase):
+    """The PER-FILE overwrite exception, asserted against the real broker.
+
+    ``overwrite`` is the caller-wide CAP and stays ``false`` (create-only) for
+    the caller used here (``agent-b``), so every overwrite below happens only
+    because the policy named that ONE file in ``overwritePaths``.  Each test
+    rewrites the rig's root-owned policy, exercises the wire, and restores the
+    policy, so no test can leak an allowlist into another.  All fixtures are
+    inside this class's disposable temp tree.
+    """
+
+    # ── policy mutation (root-owned, restored no matter what) ────────────────
+    @contextlib.contextmanager
+    def mutated_policy(self, mutate):
+        raw = read_text(self.policy)
+        try:
+            doc = json.loads(raw)
+            mutate(doc)
+            rewrite_root_owned(self.policy, json.dumps(doc, indent=2))
+            yield doc
+        finally:
+            rewrite_root_owned(self.policy, raw)
+
+    def allow(self, entries, caller="agent-b", **fields):
+        """Declare ``entries`` as that caller's allowlist (plus overrides)."""
+
+        def mutate(doc):
+            doc["callers"][caller]["overwritePaths"] = entries
+            doc["callers"][caller].update(fields)
+
+        return self.mutated_policy(mutate)
+
+    def fresh_file(self, name: str) -> str:
+        """A path in agent-b's workspace that does NOT exist yet."""
+        return os.path.join(self.ws_b, name)
+
+    # ── (a) the exact authorized path CAN be overwritten ─────────────────────
+    def test_01_the_exact_authorized_path_can_be_overwritten_when_declared(self):
+        path = self.fresh_file("allow-exact.txt")
+        st = self.place(path, "v1")
+        with self.allow([path]) as doc:
+            policy_sha = hashlib.sha256(read_bytes(self.policy)).hexdigest()
+            authz = self.authorize_ok("tok-b", path, "v2-longer", overwrite=True)
+            self.assertIs(authz["overwrite"], True, "the allowlist must grant it")
+            self.assertIs(authz["overwriteDeclared"], True)
+            self.assertIs(authz["overwritePermitted"], True)
+            self.assertIs(authz["created"], False)
+            self.assertEqual(authz["policySha256"], policy_sha,
+                             "the grant is bound to the policy that granted it")
+            self.assertEqual(authz["destination"], {
+                "dev": st.st_dev, "ino": st.st_ino, "size": st.st_size,
+                "mtimeNs": st.st_mtime_ns, "type": stat.S_IFREG,
+            })
+            # The authorization is the only effect: the broker still writes nothing.
+            self.assertEqual(read_text(path), "v1")
+            record = [r for r in self.broker.ledger()
+                      if r.get("event") == "write_authorized"
+                      and r.get("authorizationId") == authz["authorizationId"]][0]
+            self.assertIs(record["overwritePermitted"], True)
+            self.assertEqual(record["policySha256"], policy_sha)
+            self.assertIs(doc["callers"]["agent-b"]["overwrite"], False,
+                          "the caller-wide cap is untouched by the exception")
+        # After the policy is restored the SAME file is protected again.
+        self.assertDenied(self.authorize("tok-b", path, "v3", overwrite=True),
+                          "overwrite_not_permitted", "allowlist withdrawn")
+
+    def test_02_the_authorized_path_is_also_writable_with_no_declaration(self):
+        # Declaring nothing is NOT declaring false: the policy grant still makes
+        # the exact path replaceable, and the wire says so explicitly.
+        path = self.fresh_file("allow-undeclared.txt")
+        self.place(path, "v1")
+        with self.allow([path]):
+            authz = self.authorize_ok("tok-b", path, "v2")
+            self.assertIs(authz["overwrite"], True)
+            self.assertIsNone(authz["overwriteDeclared"])
+            self.assertIs(authz["overwritePermitted"], True)
+            self.assertIs(authz["created"], False)
+            self.assertEqual(read_text(path), "v1")
+
+            # Declining explicitly still refuses, allowlist or not.
+            self.assertDenied(self.authorize("tok-b", path, "v3", overwrite=False),
+                              "overwrite_not_declared", "declined under a grant")
+            self.assertEqual(read_text(path), "v1")
+
+    def test_03_a_new_file_on_the_authorized_path_is_a_plain_create(self):
+        path = self.fresh_file("allow-create.txt")
+        with self.allow([path]):
+            authz = self.authorize_ok("tok-b", path, "fresh")
+            self.assertIs(authz["created"], True)
+            self.assertIs(authz["overwritePermitted"], True)
+            self.assertFalse(os.path.exists(path))
+
+    # ── (b) every OTHER existing file stays protected ────────────────────────
+    def test_04_another_existing_file_in_the_same_workspace_still_refuses(self):
+        allowed = self.fresh_file("allow-one.txt")
+        other = self.fresh_file("allow-other.txt")
+        self.place(allowed, "v1")
+        self.place(other, "other-original")
+        with self.allow([allowed]):
+            # Undeclared: the cap is still false for every file but the named one.
+            self.assertDenied(self.authorize("tok-b", other, "clobber"),
+                              "overwrite_not_declared", "sibling file, undeclared")
+            # Declared: the policy still forbids it for anything but the named one.
+            self.assertDenied(self.authorize("tok-b", other, "clobber", overwrite=True),
+                              "overwrite_not_permitted", "sibling file, declared")
+            self.assertEqual(read_text(other), "other-original")
+            # ...while the named file in the SAME directory is granted.
+            self.authorize_ok("tok-b", allowed, "v2", overwrite=True)
+
+    def test_05_an_allowlist_entry_is_an_exact_path_not_a_prefix(self):
+        # `canonical in overwritePaths` is string equality, so neither a prefix
+        # (".../allow.txt.bak") nor a subtree (".../sub/allow.txt") inherits the
+        # exception from a neighbouring entry.
+        allowed = self.fresh_file("exact.txt")
+        sibling = self.fresh_file("exact.txt.bak")
+        subtree = os.path.join(self.ws_b, "sub", "exact.txt")
+        os.makedirs(os.path.dirname(subtree), mode=0o700, exist_ok=True)
+        for path in (allowed, sibling, subtree):
+            self.place(path, "keep")
+        with self.allow([allowed]):
+            self.authorize_ok("tok-b", allowed, "replaced", overwrite=True)
+            for path, why in ((sibling, "longer name (prefix trap)"),
+                              (subtree, "same basename in a subdirectory")):
+                self.assertDenied(self.authorize("tok-b", path, "clobber", overwrite=True),
+                                  "overwrite_not_permitted", why)
+                self.assertEqual(read_text(path), "keep")
+
+    # ── (c) a FOREIGN caller's workspace stays out of reach ──────────────────
+    def test_06_a_foreign_workspace_path_is_refused(self):
+        # agent-b's own allowlist cannot widen its ROOTS: a peer workspace is
+        # still refused structurally, before the allowlist is ever consulted.
+        owned_by_a = os.path.join(self.ws_a, "allow-foreign.txt")
+        self.place(owned_by_a, "a-original")
+        with self.allow([self.fresh_file("allow-mine.txt")]):
+            res = self.authorize("tok-b", owned_by_a, "pwn", overwrite=True)
+            self.assertDenied(res, "path_not_authorized", "peer workspace")
+            self.assertIn("outside", str(res.get("detail")))
+            self.assertEqual(read_text(owned_by_a), "a-original")
+
+    def test_07_the_policy_cannot_declare_a_path_in_another_callers_workspace(self):
+        # The allowlist is validated against the CALLER'S OWN roots at load, so
+        # naming a foreign path refuses the whole policy (fail closed).
+        foreign = os.path.join(self.ws_a, "declared-foreign.txt")
+        res_holder = {}
+        with self.allow([foreign]):
+            res_holder["res"] = self.authorize("tok-b", self.fresh_file("during-bad-policy.txt"), "x")
+        self.assertDenied(res_holder["res"], "write_policy_invalid", "foreign allowlist entry")
+        self.assertIn("own write roots", str(res_holder["res"].get("detail")))
+        # Control: with the policy restored the same caller writes a fresh file.
+        self.authorize_ok("tok-b", self.fresh_file("after-restore.txt"), "ok")
+
+    # ── (d) protected prefixes are not grantable ─────────────────────────────
+    def test_08_a_policy_protected_prefix_cannot_be_allowlisted(self):
+        inside = os.path.join(self.locked, "granted.txt")
+        def mutate(doc):
+            doc["callers"]["agent-a"]["overwritePaths"] = [inside]
+        with self.mutated_policy(mutate):
+            res = self.authorize("tok-a", os.path.join(self.ws_a, "control-a.txt"), "x")
+        self.assertDenied(res, "write_policy_invalid", "allowlisted protected prefix")
+        self.assertIn("protected resource", str(res.get("detail")))
+        self.assertIn("locked", str(res.get("detail")))
+        # The prefix is still protected on the wire after the policy is restored.
+        self.assertDenied(self.authorize("tok-a", inside, "x", overwrite=True),
+                          "path_protected", "policy protected prefix")
+
+    def test_09_a_builtin_protected_prefix_cannot_be_allowlisted(self):
+        # agent-wide's roots ARE /etc and friends, so the ROOTS check cannot be
+        # what refuses: only the builtin protected set can.
+        def mutate(doc):
+            doc["callers"]["agent-wide"]["overwritePaths"] = ["/etc/hosts"]
+        with self.mutated_policy(mutate):
+            res = self.authorize("tok-wide", "/etc/hosts", "pwn", overwrite=True)
+        self.assertDenied(res, "write_policy_invalid", "allowlisted builtin prefix")
+        self.assertIn("/etc", str(res.get("detail")))
+        self.assertIn("protected resource", str(res.get("detail")))
+
+    # ── (e) malformed allowlists fail closed AT LOAD ─────────────────────────
+    def test_10_malformed_allowlists_fail_closed_at_load(self):
+        """Every malformed shape refuses the WHOLE policy as `write_policy_invalid`.
+
+        Each case is exercised through the wire: the broker re-reads the policy
+        on every request, and the write attempted is one that would otherwise be
+        authorized (a fresh file in agent-b's own workspace), so the refusal can
+        only come from the load gate.
+        """
+        allow = self.fresh_file("case-allow.txt")
+        cases = [
+            ("non-list (string)", allow),
+            ("non-list (object)", {"path": allow}),
+            ("non-list (null)", None),
+            ("empty-string entry", [""]),
+            ("non-string entry", [7]),
+            ("relative entry", ["notes.txt"]),
+            ("relative dot entry", ["./notes.txt"]),
+            ("traversal that escapes", [os.path.join(self.ws_b, "..", "ws-a", "x.txt")]),
+            ("traversal inside the root", [os.path.join(self.ws_b, "sub", "..", "allow.txt")]),
+            ("duplicate entry", [allow, allow]),
+            ("the caller root itself", [self.ws_b]),
+            ("caller root with a trailing slash", [self.ws_b + "/"]),
+            ("path outside every root", ["/tmp/allow.txt"]),
+            ("another caller's path", [os.path.join(self.ws_a, "allow.txt")]),
+        ]
+        for index, (name, entries) in enumerate(cases):
+            with self.subTest(case=name):
+                target = self.fresh_file(f"during-case-{index}.txt")
+                with self.allow(entries):
+                    # `null` counts as a malformed list, not as "field absent":
+                    # presence-with-null must not silently degrade to `[]`.
+                    res = self.authorize("tok-b", target, "x")
+                    self.assertDenied(res, "write_policy_invalid", name)
+                    # The refusal must come from the ALLOWLIST gate, not from
+                    # some unrelated policy error: every raise site names the
+                    # caller and the field.
+                    self.assertIn("overwritePaths", str(res.get("detail")), name)
+                self.assertFalse(os.path.exists(target), f"{name}: refusal wrote a file")
+        # Control: the SAME destination is authorizable under the clean policy,
+        # so each refusal above was caused by the malformed allowlist alone.
+        self.authorize_ok("tok-b", self.fresh_file("control-clean.txt"), "ok")
+
+    # ── (f) noncanonical paths are refused, never silently repaired ──────────
+    def test_11_a_noncanonical_allowlist_entry_is_refused_not_normalized(self):
+        # `/./` and `//` both collapse under normpath, so accepting them would
+        # mean silently rewriting the policy the operator wrote.
+        for name, entry in (
+            ("dot segment", os.path.join(self.ws_b, ".", "allow.txt")),
+            ("double slash", self.ws_b + "//allow.txt"),
+            ("trailing slash", self.ws_b + "/allow.txt/"),
+        ):
+            with self.subTest(case=name):
+                with self.allow([entry]):
+                    res = self.authorize("tok-b", self.fresh_file("noncanon-policy.txt"), "x")
+                self.assertDenied(res, "write_policy_invalid", name)
+                self.assertIn("not normalized", str(res.get("detail")))
+
+    def test_12_a_noncanonical_request_path_is_normalized_then_matched(self):
+        """DEVIATION, pinned deliberately.
+
+        The task's contract is "a noncanonical request path is REFUSED rather
+        than silently normalized".  The product does the opposite:
+        `authorize_write_path` runs `os.path.normpath` on an absolute request
+        path and returns the canonical form, so `/./` and `//` are accepted and
+        the authorization names the repaired path.  This is not a widening —
+        `..` is refused from the RAW components before any normalization, and the
+        authorization, its digest and the allowlist match all use one canonical
+        string — but it is "normalized silently", so the test records what the
+        product does instead of asserting the contract.  If the product is later
+        changed to refuse such paths, this test must be updated (the `/./` and
+        `//` rows would move to a refusal code).
+        """
+        path = self.fresh_file("request-canon.txt")
+        self.place(path, "v1")
+        with self.allow([path]):
+            for raw in (path,
+                        self.ws_b + "/./request-canon.txt",
+                        self.ws_b + "//request-canon.txt"):
+                res = self.authorize("tok-b", raw, "v2", overwrite=True)
+                self.assertTrue(res.get("ok"), f"{raw!r}: expected normalization, got {res}")
+                self.assertEqual(res["result"]["authorization"]["path"], path,
+                                 f"{raw!r} must resolve to the canonical path")
+                self.assertIs(res["result"]["authorization"]["overwritePermitted"], True)
+            # Traversal, in contrast, is refused from the raw components.
+            self.assertDenied(self.authorize("tok-b", self.ws_b + "/sub/../request-canon.txt",
+                                             "v2", overwrite=True),
+                              "path_not_authorized", "raw traversal")
+        self.assertEqual(read_text(path), "v1")
+
+    def test_14_a_directory_entry_is_not_refused_at_load_gap(self):
+        """DEVIATION, pinned deliberately: the loader does NOT check file type.
+
+        The load contract says an entry must be "an absolute, normalized path to
+        a FILE strictly below one of the caller's own roots", but the loader only
+        checks absolute/normalized/under-own-root/no-duplicate/no-protected —
+        there is NO `stat` on the entry, so a path that names a DIRECTORY (and,
+        by the same omission, a FIFO or a socket) is accepted.  It is inert
+        rather than dangerous: a directory destination is still refused
+        `destination_is_directory` at authorize time, so the entry can never
+        authorize a replacement — but the policy the operator wrote is not
+        refused as declared, and the error text ("is not a file below ...") only
+        holds for the roots check.
+        """
+        directory = os.path.join(self.ws_b, "a-directory")
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        with self.allow([directory]):
+            # (1) The policy LOADS: an unrelated create in the same workspace is
+            # authorized, which is only possible if the load gate passed it.
+            self.authorize_ok("tok-b", self.fresh_file("after-dir-entry.txt"), "loaded")
+            # (2) The declared directory still cannot be replaced.
+            self.assertDenied(self.authorize("tok-b", directory, "clobber", overwrite=True),
+                              "destination_is_directory", "declared directory")
+        # A directory spelled with a trailing slash IS refused, but only because
+        # it is not normalized — not because it is a directory.
+        with self.allow([directory + "/"]):
+            res = self.authorize("tok-b", self.fresh_file("after-dir-slash.txt"), "x")
+        self.assertDenied(res, "write_policy_invalid", "directory with trailing slash")
+        self.assertIn("not normalized", str(res.get("detail")))
+
+    def test_15_an_allowlisted_destination_is_still_refused_when_it_is_a_symlink(self):
+        # The allowlist adds no exemption to the destination-type gate: the
+        # symlink refusal runs before the allowlist is consulted.
+        target = self.fresh_file("allow-link-target.txt")
+        self.place(target, "real")
+        link = self.fresh_file("allow-link.txt")
+        os.symlink(target, link)
+        with self.allow([link]):
+            self.assertDenied(self.authorize("tok-b", link, "clobber", overwrite=True),
+                              "destination_symlink", "allowlisted symlink")
 
 
 # ═══════════════════════════ 8. identity + closed schema ═════════════════════
@@ -2255,6 +2565,15 @@ OBSERVED_CODES = {
     "quota": "quota_exceeded",
     "undeclared overwrite": "overwrite_not_declared",
     "declared overwrite under a forbidding policy": "overwrite_not_permitted",
+    "overwritePaths: the declared exact file": "AUTHORIZED (overwritePermitted: true; cap stays false)",
+    "overwritePaths: any OTHER existing file in the workspace": "overwrite_not_declared (undeclared) / overwrite_not_permitted (declared)",
+    "overwritePaths: request for a foreign caller's workspace": "path_not_authorized",
+    "overwritePaths: entry outside the caller's own roots": "write_policy_invalid (whole policy refused)",
+    "overwritePaths: entry inside a protected prefix (policy or builtin)": "write_policy_invalid (whole policy refused)",
+    "overwritePaths: malformed (non-list/null, relative, .., duplicate, the root itself, empty)": "write_policy_invalid",
+    "overwritePaths: noncanonical entry (/./ or // or trailing slash)": "write_policy_invalid (not normalized)",
+    "overwritePaths: entry naming a DIRECTORY": "ACCEPTED at load — DEVIATION, inert (destination_is_directory at authorize)",
+    "noncanonical REQUEST path (/./ or //)": "ACCEPTED after normpath — DEVIATION from 'refuse'; cannot widen (.. refused raw)",
     "unregistered caller (no write roots)": "writer_unregistered",
     "token actor != policy actor": "caller_unbound",
     "policy world/group writable or non-root": "write_policy_untrusted",
