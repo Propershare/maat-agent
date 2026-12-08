@@ -77,8 +77,21 @@ OPTION-C GOVERNED MEMORY (actions `memory.write` / `memory.recall`):
   Recall is identity-scoped by the same token: the mediator returns only the
   broker identity's own rows, and any row naming another agent is dropped here.
   A memory write is NEVER an effect: it cannot produce `effect_verified`.
+
+TRANSPORT (governed memory):
+  `unix:///run/maat-memory/bridge.sock` is the DEFAULT and the only transport
+  the certified posture can reach (AF_UNIX only, no IP traffic). The broker
+  speaks a minimal HTTP/1.1 request over that socket and validates the response
+  exactly as before (`ok: true` document, /v1/whoami identity binding before the
+  token is spent). An `http://` endpoint on loopback remains available for
+  explicit configuration only: it needs the URL AND `MAAT_MEMORY_ALLOW_TCP=1`,
+  so there is no silent TCP fallback — a missing or typo'd socket path refuses
+  (`memory_upstream_unavailable` / `memory_url_invalid`), it never downgrades.
+  Every request carries `X-Maat-Agent`, the broker's explicit identity claim;
+  the socket bridge cross-checks it against the connecting uid via SO_PEERCRED
+  and refuses a mismatch. The bearer token still decides the real identity.
 """
-import errno, fcntl, hashlib, hmac, json, os, pwd, grp, re, socket, socketserver, stat, sys, tempfile, time, urllib.error, urllib.request, uuid
+import errno, fcntl, hashlib, hmac, json, os, pwd, grp, re, socket, socketserver, stat, struct, sys, tempfile, time, urllib.error, urllib.parse, urllib.request, uuid
 
 ENV = os.environ["MAAT_ENV"]
 SOCK = os.path.join(ENV, "run", "broker.sock")
@@ -116,12 +129,21 @@ OBSERVE_DEFAULT_MAX_FILE = 8 * 1024 * 1024
 OBSERVE_MAX_MATCHES = 500
 
 # --- governed memory (Option C) -----------------------------------------------
-# Memory is the Ma'at Memory mediator (:8023 write mint, :8026 identity-scoped
-# bridge). The model NEVER holds the memory token: THIS trusted process reads it
-# from its own systemd credential and presents it server-side. The token's own
-# identity is the write identity, so a caller of agent A's broker can only ever
-# produce records stamped for A — impersonating B is not expressible.
-MEMORY_URL = os.environ.get("MAAT_MEMORY_WRITE_URL", "http://127.0.0.1:8026").rstrip("/")
+# Memory is the Ma'at Memory mediator (write mint + identity-scoped bridge).
+# The model NEVER holds the memory token: THIS trusted process reads it from its
+# own systemd credential and presents it server-side. The token's own identity is
+# the write identity, so a caller of agent A's broker can only ever produce
+# records stamped for A — impersonating B is not expressible.
+#
+# TRANSPORT: the default is a UNIX domain socket. The broker's unit restricts
+# address families to AF_UNIX (and the certified posture denies IP traffic
+# outright), so a TCP peer is not even reachable; `http://` is therefore NOT a
+# fallback. It is a deliberately-scoped exception that requires BOTH an explicit
+# MAAT_MEMORY_WRITE_URL *and* MAAT_MEMORY_ALLOW_TCP=1, so a missing socket, a
+# typo'd path or an unset variable can never silently downgrade to TCP.
+MEMORY_DEFAULT_UDS = "/run/maat-memory/bridge.sock"
+MEMORY_URL = (os.environ.get("MAAT_MEMORY_WRITE_URL") or f"unix://{MEMORY_DEFAULT_UDS}").strip()
+MEMORY_ALLOW_TCP = (os.environ.get("MAAT_MEMORY_ALLOW_TCP") or "").strip().lower() in ("1", "true", "yes", "on")
 MEMORY_TOKEN_FILE = os.environ.get("MAAT_MEMORY_TOKEN_FILE") or (
     os.path.join(os.environ["CREDENTIALS_DIRECTORY"], "memory-token")
     if os.environ.get("CREDENTIALS_DIRECTORY") else "")
@@ -1306,30 +1328,80 @@ def _memory_agent(ent, caller_id):
     return f"maat-{cell}"
 
 
-def _memory_request(path, token, body=None, method="POST"):
-    headers = {"Accept": "application/json", "X-Maat-Memory-Token": token}
-    data = None
+def _memory_endpoint():
+    """Resolve MEMORY_URL to a validated transport target.
+
+    `unix://<abs path>` is the default and the only transport the certified
+    posture can reach. `http://<loopback>` is accepted ONLY when explicitly
+    configured AND MAAT_MEMORY_ALLOW_TCP=1 is set; there is no implicit TCP
+    fallback of any kind (no default port, no "try TCP if the socket is
+    missing", no host override).
+    """
+    url = MEMORY_URL
+    if url.startswith("unix://"):
+        rest = url[len("unix://"):]
+        if not rest.startswith("/") or "?" in rest or "#" in rest:
+            raise Denied("memory_url_invalid", "unix:// requires an absolute socket path")
+        path = os.path.normpath(rest)
+        if not os.path.isabs(path) or path == "/":
+            raise Denied("memory_url_invalid", "unix:// requires an absolute socket path")
+        return {"scheme": "unix", "path": path, "target": url}
+    if url.startswith("http://"):
+        if not MEMORY_ALLOW_TCP:
+            raise Denied(
+                "memory_tcp_not_allowed",
+                "TCP memory transport requires MAAT_MEMORY_ALLOW_TCP=1; unix:// is the default",
+            )
+        parts = urllib.parse.urlsplit(url)
+        host = (parts.hostname or "").lower()
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            raise Denied("memory_url_invalid", "TCP memory transport is loopback-only")
+        return {
+            "scheme": "http",
+            "url": f"http://{host}:{parts.port or 80}{parts.path.rstrip('/')}",
+            "target": url,
+        }
+    raise Denied("memory_url_invalid", "memory transport must be unix://<path> or http://<loopback>")
+
+
+def _memory_headers(path, token, body, method, agent):
+    """Headers for BOTH transports, so the wire form cannot drift between them.
+
+    `X-Maat-Agent` is the broker's explicit identity claim. The socket bridge
+    cross-checks it against SO_PEERCRED (see bridge-drafts/): a broker running as
+    one uid may not claim another agent. It is an *additional* check — the bearer
+    token still decides the actual write identity.
+    """
+    for value, label in ((token, "token"), (agent, "agent")):
+        if not value or "\r" in value or "\n" in value:
+            raise Denied("memory_identity_unset", f"{label} is empty or malformed")
+    headers = {
+        "Host": "localhost",
+        "Accept": "application/json",
+        "Connection": "close",
+        "X-Maat-Memory-Token": token,
+        "X-Maat-Agent": agent,
+    }
+    data = b""
     if body is not None:
         data = json.dumps(body, sort_keys=True).encode("utf-8")
         headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(MEMORY_URL + path, data=data, headers=headers, method=method)
-    # No proxy, no redirect: the ONLY peer this broker may talk to is the mediator.
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    try:
-        with opener.open(req, timeout=MEMORY_TIMEOUT_S) as resp:
-            raw = resp.read(1 << 20)
-    except urllib.error.HTTPError as e:
-        detail = ""
-        try:
-            detail = e.read(400).decode("utf-8", "replace")
-        except Exception:  # noqa: BLE001
-            pass
-        code = "memory_unauthorized" if e.code in (401, 403) else "memory_rejected"
-        raise Denied(code, f"upstream {e.code}: {detail[:200]}")
-    except Denied:
-        raise
-    except Exception as e:  # noqa: BLE001 — network/parse boundary
-        raise Denied("memory_upstream_unavailable", e.__class__.__name__)
+        headers["Content-Length"] = str(len(data))
+    return headers, data
+
+
+def _memory_validate(status, raw):
+    """The ONE response contract, applied identically to both transports.
+
+    A 401/403 is `memory_unauthorized`, any other non-2xx is `memory_rejected`,
+    and nothing that is not a JSON object with `ok: true` is ever accepted.
+    """
+    if status in (401, 403):
+        raise Denied("memory_unauthorized", f"upstream {status}: {raw[:200].decode('utf-8', 'replace')}")
+    if status < 200 or status >= 300:
+        raise Denied("memory_rejected", f"upstream {status}: {raw[:200].decode('utf-8', 'replace')}")
+    if len(raw) > (1 << 20):
+        raise Denied("memory_upstream_invalid", "response exceeds 1MiB")
     try:
         doc = json.loads(raw.decode("utf-8"))
     except ValueError:
@@ -1337,6 +1409,137 @@ def _memory_request(path, token, body=None, method="POST"):
     if not isinstance(doc, dict) or doc.get("ok") is not True:
         raise Denied("memory_upstream_invalid", "response is not an ok document")
     return doc
+
+
+def _memory_read_response(sock):
+    """Read one HTTP/1.1 response off a stream socket, honouring Content-Length,
+    chunked framing, or read-to-close. Bounded so a hostile peer cannot hang or
+    balloon this trusted process.
+    """
+    limit = 1 << 20
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = sock.recv(65536)
+        if not chunk:
+            raise Denied("memory_upstream_invalid", "connection closed before headers")
+        buf += chunk
+        if len(buf) > limit:
+            raise Denied("memory_upstream_invalid", "response headers exceed 1MiB")
+    head, _, body = buf.partition(b"\r\n\r\n")
+    lines = head.split(b"\r\n")
+    try:
+        status = int(lines[0].split(b" ")[1])
+    except (IndexError, ValueError):
+        raise Denied("memory_upstream_invalid", "malformed status line")
+    headers = {}
+    for line in lines[1:]:
+        name, _, value = line.partition(b":")
+        headers[name.strip().lower()] = value.strip()
+
+    if b"chunked" in headers.get(b"transfer-encoding", b"").lower():
+        data = b""
+        while True:
+            while b"\r\n" not in body:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    raise Denied("memory_upstream_invalid", "truncated chunked response")
+                body += chunk
+            size_line, _, body = body.partition(b"\r\n")
+            try:
+                size = int(size_line.split(b";")[0].strip(), 16)
+            except ValueError:
+                raise Denied("memory_upstream_invalid", "malformed chunk size")
+            if size == 0:
+                return status, data
+            while len(body) < size + 2:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    raise Denied("memory_upstream_invalid", "truncated chunk")
+                body += chunk
+            data += body[:size]
+            if len(data) > limit:
+                raise Denied("memory_upstream_invalid", "response exceeds 1MiB")
+            body = body[size + 2:]
+    length = headers.get(b"content-length")
+    if length is not None:
+        try:
+            want = int(length)
+        except ValueError:
+            raise Denied("memory_upstream_invalid", "malformed content-length")
+        if want < 0 or want > limit:
+            raise Denied("memory_upstream_invalid", "content-length out of range")
+        while len(body) < want:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            body += chunk
+        return status, body[:want]
+    while len(body) < limit:
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        body += chunk
+    return status, body
+
+
+def _memory_request_unix(endpoint, path, token, agent, body=None, method="POST"):
+    if not path.startswith("/") or " " in path or "\r" in path or "\n" in path:
+        raise Denied("memory_url_invalid", "request path is malformed")
+    headers, data = _memory_headers(path, token, body, method, agent)
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(MEMORY_TIMEOUT_S)
+    try:
+        sock.connect(endpoint["path"])
+    except OSError as e:
+        sock.close()
+        code = "memory_upstream_unavailable"
+        if e.errno in (errno.EACCES, errno.EPERM):
+            code = "memory_upstream_denied"
+        raise Denied(code, f"{e.__class__.__name__}:{errno.errorcode.get(e.errno, 'E?')}")
+    try:
+        request = f"{method} {path} HTTP/1.1\r\n"
+        request += "".join(f"{name}: {value}\r\n" for name, value in headers.items())
+        request += "\r\n"
+        sock.sendall(request.encode("utf-8") + data)
+        status, raw = _memory_read_response(sock)
+    except Denied:
+        raise
+    except OSError as e:
+        raise Denied("memory_upstream_unavailable", f"{e.__class__.__name__}:{e.errno}")
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+    return _memory_validate(status, raw)
+
+
+def _memory_request_http(endpoint, path, token, agent, body=None, method="POST"):
+    headers, data = _memory_headers(path, token, body, method, agent)
+    # No proxy, no redirect: the ONLY peer this broker may talk to is the mediator.
+    req = urllib.request.Request(endpoint["url"] + path, data=data or None, headers=headers, method=method)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=MEMORY_TIMEOUT_S) as resp:
+            status, raw = resp.status, resp.read(1 << 20)
+    except urllib.error.HTTPError as e:
+        try:
+            raw = e.read(400)
+        except Exception:  # noqa: BLE001
+            raw = b""
+        return _memory_validate(e.code, raw)
+    except Denied:
+        raise
+    except Exception as e:  # noqa: BLE001 — network/parse boundary
+        raise Denied("memory_upstream_unavailable", e.__class__.__name__)
+    return _memory_validate(status, raw)
+
+
+def _memory_request(path, token, agent, body=None, method="POST"):
+    endpoint = _memory_endpoint()
+    if endpoint["scheme"] == "unix":
+        return _memory_request_unix(endpoint, path, token, agent, body, method)
+    return _memory_request_http(endpoint, path, token, agent, body, method)
 
 
 def _check_memory_args(req, allowed_keys):
@@ -1418,11 +1621,19 @@ def _memory_ledger_append(rec):
 
 
 def _memory_context():
+    """Provenance for the ledger: transport + endpoint, never the token."""
+    try:
+        endpoint = _memory_endpoint()
+        scheme, mediator = endpoint["scheme"], endpoint["target"]
+    except Denied as d:
+        scheme, mediator = "unresolved", d.code
     return {
         "brokerPid": os.getpid(),
         "socket": SOCK,
         "brokerUid": os.getuid(),
-        "mediator": MEMORY_URL,
+        "mediator": mediator,
+        "transport": scheme,
+        "peerIdentityHeader": "X-Maat-Agent (cross-checked by the bridge against SO_PEERCRED)",
         "credential": "systemd LoadCredential memory-token (broker-side only)",
     }
 
@@ -1444,12 +1655,12 @@ def handle_memory_write(ent, caller_id, req):
     token = _memory_credential()
     # Bind the credential to the identity BEFORE spending it: a broker holding the
     # wrong agent's token must never write as that agent.
-    who = _memory_request("/v1/whoami", token, method="GET")
+    who = _memory_request("/v1/whoami", token, agent, method="GET")
     if (who.get("agent_id") or "").strip() != agent:
         raise Denied("memory_identity_mismatch",
                      f"credential identity {who.get('agent_id')!r} is not {agent!r}")
 
-    doc = _memory_request(f"/v1/store/{kind}", token, {"payload": body})
+    doc = _memory_request(f"/v1/store/{kind}", token, agent, {"payload": body})
     memory_id = doc.get(MEMORY_ID_FIELD[kind])
     if not isinstance(memory_id, str) or not memory_id.strip():
         raise Denied("memory_upstream_invalid", f"mediator returned no {MEMORY_ID_FIELD[kind]}")
@@ -1512,14 +1723,14 @@ def handle_memory_recall(ent, caller_id, req):
         raise Denied("schema_invalid", "limit must be an integer in [1,50]")
     agent = _memory_agent(ent, caller_id)
     token = _memory_credential()
-    who = _memory_request("/v1/whoami", token, method="GET")
+    who = _memory_request("/v1/whoami", token, agent, method="GET")
     if (who.get("agent_id") or "").strip() != agent:
         raise Denied("memory_identity_mismatch",
                      f"credential identity {who.get('agent_id')!r} is not {agent!r}")
     body = {"kind": kind, "limit": limit}
     if query:
         body["query"] = query
-    doc = _memory_request("/v1/recall", token, body)
+    doc = _memory_request("/v1/recall", token, agent, body)
     rows = doc.get("results")
     if not isinstance(rows, list):
         raise Denied("memory_upstream_invalid", "recall returned no results array")

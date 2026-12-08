@@ -1,0 +1,69 @@
+[Unit]
+# DRAFT — not installed. Source for /etc/systemd/system/maat-memory-bridge-socket.service
+#
+# CORRECTION vs the drafted/deployed variant: the previous draft carried
+#   Requires=maat-memory-write.service
+# and that unit DOES NOT EXIST on the host, so the service could never start
+# (systemd fails the unit outright on a Requires= to a missing unit). The only
+# unit this service depends on is the socket that feeds it.
+Description=Ma'at Memory bridge — uid-attested AF_UNIX front door to the memory mediator
+Documentation=file:/opt/maat/bin/bridge_peercred.py
+After=maat-memory-bridge-socket.socket
+Requires=maat-memory-bridge-socket.socket
+
+[Service]
+Type=exec
+# DRAFT install target: /opt/maat/bin/bridge_peercred.py (root:root, 0755).
+# Runs as root ONLY because it must read the root-owned uid->agent map
+# (/etc/maat/memory-bridge-agents.json) and log to the journal; it performs no
+# privileged operation on request data and needs no capabilities.
+ExecStart=/usr/bin/python3 /opt/maat/bin/bridge_peercred.py
+User=root
+# Group only matters in standalone mode, where the bridge binds the socket
+# itself and must create it group-connectable. Under socket activation the
+# .socket unit owns mode/owner/group.
+Group=maat-memory-sock
+
+# --- containment -----------------------------------------------------------
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+# No IP stack at all: the only address family this process may create is AF_UNIX,
+# so an upstream "tcp://" rewrite cannot be reached even if it were attempted.
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallFilter=~@privileged @mount @obsolete @cpu-emulation @debug @raw-io @reboot @swap @module @clock @resources
+SystemCallArchitectures=native
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+# /sys and /proc hardening — the measured probe results are documented in
+# 66-sys-proc-hardening.conf; the same three keys apply here because this unit is
+# a root process that consumes no kernel tunables and no cgroup data.
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ReadOnlyPaths=/sys
+ProcSubset=pid
+ProtectProc=invisible
+
+# The bridge never writes anywhere except the socket directory it serves.
+ReadWritePaths=/run/maat-memory
+# It must never be able to read an agent's signing secret or the memory token.
+InaccessiblePaths=/var/lib/maat/secrets /var/lib/maat/journals /var/lib/maat/evidence
+
+Restart=on-failure
+RestartSec=1
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

@@ -214,6 +214,10 @@ describe("Option C — broker-mediated governed memory", () => {
 				...process.env,
 				MAAT_ENV: env,
 				MAAT_MEMORY_WRITE_URL: mediatorUrl,
+				// The stub mediator is an HTTP server in THIS process, so the broker
+				// must be given the explicit TCP opt-in: unix:// is the default and
+				// http:// is refused without MAAT_MEMORY_ALLOW_TCP=1.
+				MAAT_MEMORY_ALLOW_TCP: "1",
 				MAAT_MEMORY_TOKEN_FILE: join(dir, env === orchEnv ? "mem-orch.token" : "mem-ka2.token"),
 				MAAT_DELEGATION_FILE: join(dir, "no-registry.json"),
 				MAAT_AGENT_SECRETS_DIR: join(dir, "secrets"),

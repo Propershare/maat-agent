@@ -1,0 +1,39 @@
+[Unit]
+# DRAFT — not installed. Source for /etc/systemd/system/maat-memory-bridge.socket
+# on the governed host.
+#
+# The SOCKET unit is the single owner of the listening socket: it creates it,
+# applies mode/owner/group and removes it on stop. The service is socket-activated
+# (Accept=no => the service gets the listening fd, not a connected one), so a
+# restart of the service never races another binder and never leaves a stale node.
+Description=Ma'at Memory bridge socket — AF_UNIX endpoint for the governed broker
+Documentation=file:/opt/maat/bin/bridge_peercred.py
+
+[Socket]
+# The broker's DEFAULT endpoint (native-runtime/containment/bin/broker.py:
+# MEMORY_DEFAULT_UDS). Any other path requires an explicit, reviewed override.
+ListenStream=/run/maat-memory/bridge.sock
+
+# Gate: only members of the dedicated group may even connect. Measured on this
+# host, mode 0660 with the WRONG group makes connect() fail EACCES for an agent
+# uid (0660 root:maat-agents -> uid 997: EACCES), and the right group lets it
+# through (0660 root:maat-gov -> uid 997: OK, SO_PEERCRED peer_uid=997).
+SocketMode=0660
+SocketUser=root
+# DEDICATED group, created by the operator for exactly this socket. Do NOT reuse
+# maat-gov or maat-agents: membership is the "may knock" set, and it must be
+# enumerable on its own. The group is the gate; SO_PEERCRED (in the bridge) is
+# the identity. Neither replaces the other.
+SocketGroup=maat-memory-sock
+
+# No socket file outlives the unit: a stopped bridge is not a connectable one.
+RemoveOnStop=yes
+
+# /run/maat-memory is the socket's own directory; 0750 keeps it unlistable for
+# the agent uids that may still connect to the node inside it.
+RuntimeDirectory=maat-memory
+RuntimeDirectoryMode=0750
+DirectoryMode=0750
+
+[Install]
+WantedBy=sockets.target
