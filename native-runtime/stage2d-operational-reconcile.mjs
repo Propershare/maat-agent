@@ -37,6 +37,7 @@
  *   node native-runtime/stage2d-operational-reconcile.mjs --plan
  *   node native-runtime/stage2d-operational-reconcile.mjs --apply
  *   node native-runtime/stage2d-operational-reconcile.mjs --verify
+ *   node native-runtime/stage2d-operational-reconcile.mjs --verify-corpus
  *
  *   --plan    read-only: verify both journal chains + the evidence chain, select
  *             the trailing fenced generations, run the live oracle on each, and
@@ -45,8 +46,15 @@
  *             time through pilot.reconciliation.reconcile(), then the full
  *             write-free post-verification (as --verify).
  *   --verify  re-run the post-verification only (no writes at all).
+ *   --verify-corpus  read-only historical verifiability: verify the three chains,
+ *             attribute EVERY receipt in the evidence journal to exactly one
+ *             lawful key derivation (live credential + retired archives), print
+ *             the per-rule tally, and assert both journals are byte-identical.
+ *             It deliberately makes no claim about which generation set is in
+ *             scope (that is --plan/--apply) — it answers one question: are the
+ *             receipts this journal already holds still independently verifiable?
  */
-import { createHash, createHmac, randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
 	chmodSync,
 	copyFileSync,
@@ -68,6 +76,7 @@ const DIST = process.env.MAAT_RUNTIME_DIST?.trim() || join(REPO, "packages/codin
 
 const STATE_ROOT = "/var/lib/maat/state/ka2";
 const AGENT_ROOT = "/var/lib/maat/agents/ka2";
+const AGENT_NAME = "ka2";
 const WORKSPACE = join(AGENT_ROOT, "work");
 /** The declared intended-consequence path every scoped generation names. */
 const TARGET_PATH = join(WORKSPACE, "ka2-note-1.md");
@@ -79,6 +88,14 @@ const EOJ_MARKERS = `${EOJ_PATH}.commit-markers`;
 const STATUS_PATH = join(STATE_ROOT, "evidence/pilot-execution-status.jsonl");
 const EVIDENCE_PATH = join(STATE_ROOT, "evidence/pilot-evidence.jsonl");
 const IDENTITY_FILE = join(STATE_ROOT, "secrets/ka2.identity");
+/**
+ * Where the rotation procedure keeps the byte-exact pre-rotation credentials
+ * (`<root>/<stamp>/<agent>/<agent>.identity.<role>.pre-rotation`, root-only).
+ * Those archives are what keep receipts written under a RETIRED key verifiable
+ * after the live credential rotates. Overridable only to point at a different
+ * root-only archive root; the ownership/mode checks below are not overridable.
+ */
+const IDENTITY_ARCHIVE_ROOT = process.env.MAAT_IDENTITY_ARCHIVE_DIR?.trim() || "/var/lib/maat/secrets/rotation-archive";
 const BACKUP_ROOT = join(STATE_ROOT, "backups");
 
 /** The live agent plane's actor (must match the reserve records we reconcile). */
@@ -129,6 +146,9 @@ function requireRoot() {
  *                          .join("\n"))
  *      — four fields, in that order, newline-joined, signature last (empty
  *      string when absent). Nothing else (no nonce, actorId, epoch, attemptId).
+ *      That message is FIXED for the life of the format and is reproduced by
+ *      `bindingMessage` / `deriveBindingHash` in
+ *      `src/governance/identity-binding-rules.ts`.
  *
  *   2. `src/governance/stage2c-execution.ts:230` calls it with
  *      `this.options.identitySecret` and `descriptor.binding`, and line 204
@@ -143,54 +163,40 @@ function requireRoot() {
  *      sets that to the agent's LoadCredential identity (the same bytes as
  *      `$STATE/secrets/ka2.identity`, the file this CLI reads).
  *
- * THE DIVERGENCE IS THE KEY, NOT THE MESSAGE. When these receipts were written
- * the deployed build read that credential with `readFileSync(path,"utf8").trim()`
- * (`/opt/maat/app/dist/core/sdk.js:249`, and pre-fix `src/core/sdk.ts`).
- * `*.identity` is 32 bytes of RAW key material, not UTF-8, so that read
- * substituted U+FFFD for every invalid byte and then re-encoded the resulting
- * STRING as UTF-8: 32 raw bytes became 56 key bytes carrying 12 replacement
- * characters. The current source (`governance/identity-credential.ts`
- * `readIdentityKeyFile`) fixes this to the byte-exact rule, so a receipt
- * written by the fixed build carries a DIFFERENT digest for the same binding.
+ * THE DIVERGENCE IS THE KEY, NOT THE MESSAGE — and the KEY HAS CHANGED MORE THAN
+ * ONCE. When the oldest receipts were written the deployed build read that
+ * credential with `readFileSync(path,"utf8").trim()` (`/opt/maat/app/dist/core/sdk.js:249`,
+ * and pre-fix `src/core/sdk.ts`). `*.identity` was 32 bytes of RAW key material,
+ * so that read substituted U+FFFD for every invalid byte and re-encoded the
+ * STRING: 32 raw bytes became 56 key bytes carrying 12 replacement characters.
+ * The fixed source (`governance/identity-credential.ts` `readIdentityKeyFile`)
+ * keys the RAW bytes instead, and a credential rotated since then is the
+ * EXPLICIT versioned form `MAAT-KEY/1 hex`, whose key is the DECODED payload.
  *
- * So the key rule is DETERMINED, not assumed: both lawful rules are computed
- * from the credential file and the one that reproduces the journal is selected
- * by the evidence corpus itself. Exactly one rule must reproduce EVERY receipt
- * that carries a bindingHash — zero or two is a refusal. The check is never
- * relaxed to obtain a pass: a mismatch is still a hard stop, and what is
- * accepted is an exact HMAC over the four binding halves under a key derived
- * from the real credential by a rule this repository implements.
+ * So a journal written across both fixes is MIXED by construction, and demanding
+ * one rule for the whole corpus would refuse to verify this system's own
+ * history — a false negative, not a safety property. What is enforced instead is
+ * PER-RECEIPT ATTRIBUTION (see `src/governance/identity-binding-rules.ts`):
+ *
+ *   * candidate derivations are built from every credential the operator put in
+ *     evidence — the LIVE credential through the shared parser
+ *     (`parseIdentityCredential`, the same function the agent plane's
+ *     `readIdentityKeyFile` wraps, and the byte-for-byte twin of the broker's
+ *     `parse_identity_credential`), plus each RETIRED pre-rotation archive the
+ *     rotation procedure wrote;
+ *   * every receipt that carries a `bindingHash` must be reproduced by EXACTLY
+ *     ONE candidate: zero matches is a hard stop, and so is more than one
+ *     DISTINCT key. (Several rule names resolving to the same key bytes are one
+ *     derivation, counted once — otherwise a plain-ASCII legacy credential would
+ *     "ambiguously" match itself.)
+ *   * the tally is REPORTED, e.g. legacy=204, byte_exact=3, versioned=3, so the
+ *     operator sees the history the journal actually has.
+ *
+ * The check is never relaxed to obtain a pass: a receipt that no lawful rule
+ * reproduces still stops the run, and what is accepted is an exact HMAC over the
+ * four binding halves under a key derived from a real, root-owned credential file
+ * by a rule this repository implements.
  */
-function bindingMessage(binding) {
-	return [binding.actionId, binding.correlationId, binding.argumentHash, binding.signature ?? ""].join("\n");
-}
-
-function deriveBindingHash(key, binding) {
-	return createHmac("sha256", key).update(bindingMessage(binding)).digest("hex");
-}
-
-const BINDING_KEY_RULES = [
-	{
-		rule: "legacy_lossy_utf8_trim",
-		source: "readFileSync(path,'utf8').trim() (deployed build / pre-fix sdk.ts)",
-		key: (raw) => Buffer.from(raw.toString("utf8").trim(), "utf8"),
-	},
-	{
-		rule: "byte_exact_raw",
-		source: "identityKeyMaterial(raw) — raw bytes minus one trailing newline (current source)",
-		key: (raw) => {
-			let material = raw;
-			if (material.length > 0 && material[material.length - 1] === 0x0a) {
-				material = material.subarray(0, material.length - 1);
-				if (material.length > 0 && material[material.length - 1] === 0x0d) {
-					material = material.subarray(0, material.length - 1);
-				}
-			}
-			return material;
-		},
-	},
-];
-
 /** attemptId -> the binding object exactly as the producing plane serialized it. */
 function attemptBindings(eoj) {
 	const bindings = new Map();
@@ -209,40 +215,104 @@ function attemptBindings(eoj) {
 	return bindings;
 }
 
+// ---------------------------------------------------------------------------
+// credential sources — the live credential + the retired archives
+// ---------------------------------------------------------------------------
 /**
- * Pick the ONE key rule that reproduces the whole evidence corpus, and prove it
- * did. Refuses on zero or multiple winners (never "use whichever passes").
+ * Every credential file this verifier may derive a key from, each through the
+ * SHARED parser (never a local re-implementation of the format).
+ *
+ * The archive is not an arbitrary directory: the rotation procedure creates it
+ * root-owned 0700 with 0600 member files, so a member that is not root-owned, is
+ * a symlink, is group/world reachable, or is hard-linked is a REFUSAL rather
+ * than a skipped file. Accepting a credential file somebody else can rewrite
+ * would be accepting a key somebody else can choose.
  */
-function resolveBindingDerivation(identityRaw, eoj, receipts) {
+function credentialSources(parseIdentityCredential) {
+	const sources = [];
+	const read = (label, path) => {
+		let raw;
+		try {
+			raw = readFileSync(path);
+		} catch (error) {
+			fail(`credential ${label} is unreadable: ${error instanceof Error ? error.message : String(error)}`);
+		}
+		let parsed;
+		try {
+			parsed = parseIdentityCredential(raw);
+		} catch (error) {
+			// The parser's messages name a code and a structural fault, never bytes.
+			fail(`credential ${label} was REFUSED by the shared parser: ${error instanceof Error ? error.message : String(error)}`);
+		}
+		return { label, raw, parsed };
+	};
+
+	// 1. the live credential the agent signs with today
+	sources.push(read(`live:${IDENTITY_FILE}`, IDENTITY_FILE));
+
+	// 2. retired credentials, byte-exact and root-only by construction
+	if (!existsSync(IDENTITY_ARCHIVE_ROOT)) {
+		console.warn(
+			`note: no identity archive at ${IDENTITY_ARCHIVE_ROOT} — only the live credential is in evidence ` +
+				`(receipts written under a retired key would now be unexplained, and that is a refusal, not a pass)`,
+		);
+		return sources;
+	}
+	const rootStat = lstatSync(IDENTITY_ARCHIVE_ROOT);
+	if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || rootStat.uid !== 0 || (rootStat.mode & 0o077) !== 0) {
+		fail(
+			`identity archive root ${IDENTITY_ARCHIVE_ROOT} must be a real directory owned by uid 0 with no group/world ` +
+				`access (saw uid ${rootStat.uid} mode ${(rootStat.mode & 0o777).toString(8)})`,
+		);
+	}
+	const suffix = ".pre-rotation";
+	for (const stamp of readdirSync(IDENTITY_ARCHIVE_ROOT).sort()) {
+		const agentDir = join(IDENTITY_ARCHIVE_ROOT, stamp, AGENT_NAME);
+		let stat;
+		try {
+			stat = lstatSync(agentDir);
+		} catch {
+			continue;
+		}
+		if (!stat.isDirectory() || stat.isSymbolicLink()) continue;
+		for (const name of readdirSync(agentDir).sort()) {
+			if (!name.startsWith(`${AGENT_NAME}.identity.`) || !name.endsWith(suffix)) continue;
+			const path = join(agentDir, name);
+			const member = lstatSync(path);
+			const mode = member.mode & 0o777;
+			if (!member.isFile() || member.isSymbolicLink()) fail(`archive member ${path} is not a regular file`);
+			if (member.uid !== 0) fail(`archive member ${path} is not owned by uid 0 (uid ${member.uid})`);
+			if ((mode & 0o077) !== 0) fail(`archive member ${path} is reachable by group/world (mode ${mode.toString(8)})`);
+			if (member.nlink !== 1) fail(`archive member ${path} has ${member.nlink} hard links`);
+			sources.push(read(`archive:${path}`, path));
+		}
+	}
+	return sources;
+}
+
+/**
+ * Attribute EVERY receipt in the corpus to exactly one lawful derivation, prove
+ * it, and refuse on zero or multiple matches. Never "use whichever passes".
+ */
+function resolveBindingDerivation(mod, sources, eoj, receipts) {
 	const bindings = attemptBindings(eoj);
 	const bound = receipts.filter((r) => typeof r.bindingHash === "string" && HEX64.test(r.bindingHash));
 	if (bound.length === 0) fail("no evidence receipt carries a bindingHash — the derivation cannot be reproduced");
-	const orphaned = bound.filter((r) => !bindings.has(r.attemptId));
-	if (orphaned.length > 0) {
+	const attribution = mod.attributeBindingReceipts(sources, bound, bindings);
+	console.log(`receipt attribution: ${attribution.report}`);
+	for (const row of attribution.tally) console.log(`  rule ${row.rule.padEnd(36)} ${row.receipts} receipt(s)`);
+	for (const row of attribution.candidates) {
+		console.log(`  key  ${row.fingerprint}  rule=${row.rule}  sources=${row.sources.join(", ")}`);
+	}
+	if (attribution.unexplained > 0) {
 		fail(
-			`${orphaned.length} receipt(s) carry a bindingHash but their attempt has no readable EOJ bindingReference ` +
-				`(torn provenance) — refusing to reconcile`,
+			`${attribution.unexplained} receipt(s) are reproduced by NO lawful key derivation ` +
+				`(candidates: ${attribution.candidates.map((c) => `${c.rule}/${c.fingerprint}`).join(", ") || "none"}) ` +
+				`— a receipt no rule explains is never accepted`,
 		);
 	}
-	const tally = BINDING_KEY_RULES.map((candidate) => {
-		const key = candidate.key(identityRaw);
-		let matched = 0;
-		for (const receipt of bound) {
-			if (deriveBindingHash(key, bindings.get(receipt.attemptId)) === receipt.bindingHash) matched += 1;
-		}
-		return { ...candidate, key, matched };
-	});
-	const report = tally.map((t) => `${t.rule}=${t.matched}/${bound.length}`).join(", ");
-	const winners = tally.filter((t) => t.matched === bound.length);
-	if (winners.length !== 1) {
-		fail(
-			`receipt binding derivation is NOT reproducible: ${report}. ` +
-				`Expected exactly one key rule to reproduce all ${bound.length} receipts.`,
-		);
-	}
-	const [winner] = winners;
-	if (winner.key.length === 0) fail("the selected key rule yielded empty key material");
-	return { ...winner, bindings, receiptsVerified: bound.length, report };
+	if (!attribution.ok) fail(`receipt attribution is NOT lawful: ${attribution.problems.join("; ")}`);
+	return { ...attribution, bindings, receiptsVerified: attribution.attributed };
 }
 
 /** Tolerant JSONL reader: an unterminated trailing line is not yet durable. */
@@ -448,7 +518,10 @@ function loadEvidenceFor(identity, statusRecords, receipts) {
 // ---------------------------------------------------------------------------
 async function buildContext() {
 	const { loadTrustedReconciliation } = await import(join(DIST, "maat/reconciliation-config.js"));
-	const { readIdentityKeyFile } = await import(join(DIST, "governance/identity-credential.js"));
+	const { readIdentityKeyFile, parseIdentityCredential, secretFingerprint } = await import(
+		join(DIST, "governance/identity-credential.js")
+	);
+	const rules = await import(join(DIST, "governance/identity-binding-rules.js"));
 	const { createPilotComposition } = await import(join(DIST, "maat/pilot-composition.js"));
 
 	const trusted = loadTrustedReconciliation();
@@ -463,6 +536,13 @@ async function buildContext() {
 	if (!Buffer.isBuffer(identityKey) || identityKey.length === 0) {
 		fail(`identity credential unusable at ${IDENTITY_FILE}`);
 	}
+	// One parser, two callers: the SIGNING key must be exactly what the agent
+	// plane's own reader produces from these bytes, and the derivation candidates
+	// must come from the same parse. A disagreement is a refusal, never a guess.
+	const liveParsed = parseIdentityCredential(identityRaw);
+	if (!liveParsed.key.equals(identityKey)) {
+		fail(`readIdentityKeyFile and parseIdentityCredential disagree on ${IDENTITY_FILE} — refusing`);
+	}
 
 	const composition = createPilotComposition({
 		actorId: ACTOR,
@@ -475,15 +555,16 @@ async function buildContext() {
 	if (!composition.reconciliation.allowlisted(trusted.reconciliation.reconcilerId)) {
 		fail("loaded reconcilerId is not allowlisted by its own composition (AT-06)");
 	}
-	// Reproduce the EXACT binding derivation the receipts were written under,
-	// selected by the evidence corpus (see resolveBindingDerivation).
-	const derivation = resolveBindingDerivation(identityRaw, readJsonl(EOJ_PATH), await composition.evidence.all());
 	console.log(
-		`receipt binding derivation: rule=${derivation.rule} [${derivation.source}] ` +
-			`— reproduced ${derivation.receiptsVerified}/${derivation.receiptsVerified} receipts (${derivation.report})`,
+		`live credential: ${IDENTITY_FILE} (${liveParsed.versioned ? `versioned ${liveParsed.encoding}` : "legacy raw"}, ` +
+			`${identityKey.length}-byte key, fp ${secretFingerprint(identityKey)}) — SIGNING key for anything this run appends`,
 	);
-	const identity = { key: identityKey, raw: identityRaw, derivation };
-	return { trusted, composition, identity, derivation };
+	// Attribute every historical receipt to exactly one lawful derivation; the
+	// keys themselves are only ever reported as fingerprints.
+	const sources = credentialSources(parseIdentityCredential);
+	const derivation = resolveBindingDerivation(rules, sources, readJsonl(EOJ_PATH), await composition.evidence.all());
+	const identity = { key: identityKey, raw: identityRaw, parsed: liveParsed, derivation };
+	return { trusted, composition, identity, derivation, rules };
 }
 
 async function verifyChains(ctx) {
@@ -576,16 +657,27 @@ async function planMode(ctx) {
 
 /**
  * The binding object this attempt was authorized under, plus the bindingHash
- * DERIVED from it with the corpus-proven key rule — the only accepted value.
+ * DERIVED from it with the derivation the corpus ATTRIBUTED to this attempt —
+ * the only accepted value. Attribution is per attempt: one journal can hold
+ * receipts bound under a retired key and receipts bound under the live one, and
+ * each must be checked under the key that actually produced it.
  */
 function scopedIdentity(generation, ctx) {
 	const binding = ctx.derivation.bindings.get(generation.attemptId);
 	if (!binding) fail(`attempt ${generation.attemptId} has no readable EOJ bindingReference — refusing`);
+	const attributed = ctx.derivation.byAttempt.get(generation.attemptId);
+	if (!attributed) {
+		fail(
+			`attempt ${generation.attemptId} has no attributed key derivation — its receipts were not reproduced ` +
+				`by any lawful rule, so nothing about it can be reconciled`,
+		);
+	}
 	return {
 		...generation,
 		binding,
-		derivationRule: ctx.derivation.rule,
-		reserveBindingHash: deriveBindingHash(ctx.derivation.key, binding),
+		derivationRule: attributed.rule,
+		derivationFingerprint: attributed.fingerprint,
+		reserveBindingHash: ctx.rules.deriveBindingHash(attributed.key, binding),
 	};
 }
 
@@ -916,6 +1008,65 @@ function resolvedScopedIdentities(arj) {
 	return scoped;
 }
 
+async function verifyCorpusMode(ctx) {
+	requireRoot();
+	const before = { arj: sha256File(ARJ_PATH), eoj: sha256File(EOJ_PATH) };
+	const chains = await verifyChains(ctx);
+	console.log("journal chains: OK", JSON.stringify(chains));
+
+	const { arj, eoj } = loadLive();
+	const receipts = await ctx.composition.evidence.all();
+	const bound = receipts.filter((r) => typeof r.bindingHash === "string" && HEX64.test(r.bindingHash));
+	const resolves = arj.filter((r) => r.kind === "resolve");
+	const fenced = selectFencedGenerations(arj, eoj);
+
+	// Per-ATTEMPT census of what the corpus actually is, alongside the per-receipt
+	// tally resolveBindingDerivation already printed.
+	const attemptsByRule = new Map();
+	for (const candidate of ctx.derivation.byAttempt.values()) {
+		attemptsByRule.set(candidate.rule, (attemptsByRule.get(candidate.rule) ?? 0) + 1);
+	}
+	printTable(
+		"HISTORICAL VERIFIABILITY (read-only)",
+		ctx.derivation.tally.map((row) => ({
+			rule: row.rule,
+			receipts: row.receipts,
+			attempts: attemptsByRule.get(row.rule) ?? 0,
+			sources: (ctx.derivation.candidates.find((c) => c.rule === row.rule)?.sources ?? []).length,
+		})),
+	);
+
+	console.log(`receipts carrying a bindingHash: ${bound.length}`);
+	console.log(`  attributed to exactly one derivation: ${ctx.derivation.attributed}`);
+	console.log(`  unexplained: ${ctx.derivation.unexplained}   ambiguous: ${ctx.derivation.ambiguous}   orphaned: ${ctx.derivation.orphaned}`);
+	console.log(`per-rule tally: ${ctx.derivation.tally.map((row) => `${row.rule}=${row.receipts}`).join(", ") || "none"}`);
+	for (const candidate of ctx.derivation.candidates) {
+		console.log(`  derivation fp ${candidate.fingerprint} (${candidate.rule}) from ${candidate.sources.join(", ")}`);
+	}
+	console.log(
+		`journals: ARJ ${arj.length} records, EOJ ${eoj.length}, evidence ${chains.evidence.records}; resolves ${resolves.length} ` +
+			`(${[...new Set(resolves.map((r) => r.terminalClass))].sort().join(",") || "none"})`,
+	);
+	const trailing = fenced.slice(0, EXPECTED_IDENTITIES);
+	const seqs = trailing.flatMap((g) => [g.firstSeq, g.lastSeq]);
+	const span = seqs.length > 0 ? `${Math.min(...seqs)}-${Math.max(...seqs)}` : "n/a";
+	console.log(
+		`fenced generations: ${fenced.length}; trailing ${EXPECTED_IDENTITIES} span ARJ seqs ${span} ` +
+			`(window the apply path asserts: ${EXPECTED_SEQ_SPAN[0]}-${EXPECTED_SEQ_SPAN[1]} — ` +
+			`${span === `${EXPECTED_SEQ_SPAN[0]}-${EXPECTED_SEQ_SPAN[1]}` ? "MATCHES" : "DIFFERS; reported, not asserted here"})`,
+	);
+
+	const after = { arj: sha256File(ARJ_PATH), eoj: sha256File(EOJ_PATH) };
+	if (after.arj !== before.arj || after.eoj !== before.eoj) {
+		fail(`--verify-corpus was NOT write-free: ARJ ${before.arj}->${after.arj} EOJ ${before.eoj}->${after.eoj}`);
+	}
+	if (!ctx.derivation.ok) fail(`receipt attribution is NOT lawful: ${ctx.derivation.problems.join("; ")}`);
+	console.log(`journals byte-identical across the run (arj ${before.arj}, eoj ${before.eoj})`);
+	console.log(
+		"verify-corpus: OK — every receipt this journal holds is independently reproducible under exactly one lawful derivation",
+	);
+}
+
 async function verifyMode(ctx) {
 	requireRoot();
 	const chains = await verifyChains(ctx);
@@ -1044,8 +1195,8 @@ function printTable(title, rows) {
 // entry
 // ---------------------------------------------------------------------------
 const mode = process.argv[2];
-if (!["--verify-config", "--plan", "--apply", "--verify"].includes(mode)) {
-	console.error("usage: stage2d-operational-reconcile.mjs [--verify-config|--plan|--apply|--verify]");
+if (!["--verify-config", "--plan", "--apply", "--verify", "--verify-corpus"].includes(mode)) {
+	console.error("usage: stage2d-operational-reconcile.mjs [--verify-config|--plan|--apply|--verify|--verify-corpus]");
 	process.exit(64);
 }
 try {
@@ -1055,6 +1206,7 @@ try {
 		const ctx = await buildContext();
 		if (mode === "--plan") await planMode(ctx);
 		else if (mode === "--apply") await applyMode(ctx);
+		else if (mode === "--verify-corpus") await verifyCorpusMode(ctx);
 		else await verifyMode(ctx);
 	}
 } catch (error) {
