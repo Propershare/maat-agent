@@ -91,7 +91,7 @@ TRANSPORT (governed memory):
   the socket bridge cross-checks it against the connecting uid via SO_PEERCRED
   and refuses a mismatch. The bearer token still decides the real identity.
 """
-import errno, fcntl, hashlib, hmac, json, os, pwd, grp, re, socket, socketserver, stat, struct, sys, tempfile, time, urllib.error, urllib.parse, urllib.request, uuid
+import base64, binascii, errno, fcntl, hashlib, hmac, json, os, pwd, grp, re, socket, socketserver, stat, struct, sys, tempfile, time, urllib.error, urllib.parse, urllib.request, uuid
 
 ENV = os.environ["MAAT_ENV"]
 SOCK = os.path.join(ENV, "run", "broker.sock")
@@ -209,7 +209,15 @@ def delegation_digest(core):
 
 
 def sign_digest(digest, secret):
-    return hmac.new(secret.encode("utf-8"), digest.encode("utf-8"), hashlib.sha256).hexdigest()
+    """HMAC-SHA256 over the digest, keyed by the caller's RAW identity bytes.
+
+    `secret` is BYTES on both planes (broker.py and the agent plane read the same
+    `{caller}.identity` file with no text decode). A `str` is accepted only for
+    callers that already hold text, and is encoded once, never round-tripped.
+    """
+    key = digest.encode("utf-8")
+    material = secret.encode("utf-8") if isinstance(secret, str) else bytes(secret)
+    return hmac.new(material, key, hashlib.sha256).hexdigest()
 
 
 def sha256_bytes(data):
@@ -472,15 +480,202 @@ def append_receipt(rec):
 
 
 # ───────────────────────── delegate.deliver ───────────────────────────────────
+IDENTITY_TERMINATOR = b"\n"
+
+
+def identity_key_material(raw):
+    """The HMAC key, verbatim: raw bytes minus ONE trailing newline.
+
+    An identity file is RAW KEY MATERIAL, not text. Stripping it as text is
+    lossy in two ways that both broke the write plane:
+      * a non-UTF-8 secret (32 arbitrary bytes) raises UnicodeDecodeError, an
+        INTERNAL fault that used to be mislabelled `bad_request`;
+      * `.strip()` removes leading/trailing whitespace BYTES, so a secret that
+        legitimately begins or ends with 0x09/0x20/0x0d would silently change.
+    Only a single trailing newline terminator is removed, and BOTH planes apply
+    exactly this rule (the agent plane: `identityKeyMaterial` in
+    write-authorization.ts), so the bytes used as the HMAC key are identical.
+    """
+    if raw.endswith(IDENTITY_TERMINATOR):
+        raw = raw[: -len(IDENTITY_TERMINATOR)]
+        if raw.endswith(b"\r"):
+            raw = raw[:-1]
+    return raw
+
+
+# ─────────────────────── identity credential (versioned) ──────────────────────
+# THE SAME FORMAT AND THE SAME CODES AS THE AGENT PLANE.
+# TypeScript twin: packages/coding-agent/src/governance/identity-credential.ts
+# (parseIdentityCredential / IdentityCredentialCode). If one side gains a code,
+# the other gains it in the same commit or the planes disagree about what a
+# malformed credential IS.
+#
+#   MAAT-KEY/1 <hex|base64>\n<payload>[\n]
+#
+# BACKWARD COMPATIBILITY IS EXPLICIT, NOT ACCIDENTAL:
+#   * a file that does NOT begin with the ASCII magic is LEGACY RAW BYTES and the
+#     key is `identity_key_material(file)` — this covers the live 32-byte random
+#     files AND the mojibake credential (8 × U+FFFD, i.e. bytes EF BF BD × 8).
+#     Neither is text-shaped to us: U+FFFD bytes read from disk are used
+#     verbatim, never re-minted.
+#   * a unicode-encoded `MAAT-KEY/1` header is not recognised (only ASCII bytes
+#     match) and such a file is legacy raw bytes too.
+#   * a raw key that happens to begin with `MAAT-KEY/` is REFUSED
+#     (credential_version_unsupported / credential_header_invalid) rather than
+#     silently keyed: fail-closed.
+#
+# NO SECRET IS EVER LOGGED OR RAISED. Messages carry a code, a path and
+# structural facts (payload byte length) only — never bytes, never the decoded
+# key, never the header token.
+IDENTITY_CREDENTIAL_MAGIC = b"MAAT-KEY/"
+IDENTITY_CREDENTIAL_VERSION = b"1"
+IDENTITY_CREDENTIAL_ENCODINGS = ("hex", "base64")
+_CREDENTIAL_HEX_RE = re.compile(rb"^(?:[0-9a-fA-F]{2})+$")
+_CREDENTIAL_B64_RE = re.compile(rb"^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$")
+
+
+class IdentityCredentialError(Exception):
+    """A credential was refused. `code` is one of the seven documented codes."""
+
+    def __init__(self, code, detail=""):
+        super().__init__(f"{code}: {detail}" if detail else code)
+        self.code = code
+        self.detail = detail
+
+
+def parse_identity_credential(raw):
+    """Parse credential bytes into (key_bytes, encoding).
+
+    Returns ``(key, "raw" | "hex" | "base64")``. Raises
+    ``IdentityCredentialError`` (never returns a guess): the seven codes are
+    credential_read_failed / credential_empty / credential_version_unsupported /
+    credential_header_invalid / credential_encoding_unknown /
+    credential_payload_invalid / credential_payload_empty.
+    """
+    if not isinstance(raw, (bytes, bytearray)):
+        raise IdentityCredentialError("credential_read_failed", "credential is not bytes")
+    raw = bytes(raw)
+
+    if not raw.startswith(IDENTITY_CREDENTIAL_MAGIC):
+        # LEGACY: raw key material. Backward compatible by design and by test.
+        key = identity_key_material(raw)
+        if not key:
+            raise IdentityCredentialError(
+                "credential_empty",
+                "legacy raw credential holds no key material after the terminator",
+            )
+        return key, "raw"
+
+    # Versioned header. The header line MUST be ASCII text ending in LF.
+    newline = raw.find(b"\n")
+    if newline < 0:
+        raise IdentityCredentialError(
+            "credential_header_invalid",
+            "credential begins with the magic but has no header line terminator",
+        )
+    header_bytes = raw[:newline]
+    try:
+        header = header_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        raise IdentityCredentialError(
+            "credential_header_invalid",
+            "credential begins with the magic but the header line is not ASCII",
+        ) from None
+    if any(byte < 0x20 or byte > 0x7E for byte in header_bytes):
+        raise IdentityCredentialError(
+            "credential_header_invalid",
+            "header line has leading/trailing whitespace or non-printable bytes",
+        )
+
+    fields = header.split(" ")
+    if len(fields) != 2:
+        raise IdentityCredentialError(
+            "credential_header_invalid",
+            "header must be exactly 'MAAT-KEY/<version> <encoding>' with one space",
+        )
+    encoding_token = fields[1]
+    if header_bytes.split(b" ")[0] != IDENTITY_CREDENTIAL_MAGIC + IDENTITY_CREDENTIAL_VERSION:
+        # Do NOT echo the tag: it could carry key material from a raw file that
+        # merely happens to start with the magic.
+        raise IdentityCredentialError(
+            "credential_version_unsupported",
+            "this build reads MAAT-KEY/1; the credential declares another version",
+        )
+    if encoding_token not in IDENTITY_CREDENTIAL_ENCODINGS:
+        raise IdentityCredentialError(
+            "credential_encoding_unknown",
+            "declared encoding is not one of hex, base64 "
+            f"(token length {len(encoding_token)})",
+        )
+    encoding = encoding_token
+
+    # Body: everything after the header LF, with at most one trailing newline
+    # (the same terminator rule as the raw form). Nothing else is stripped.
+    body = identity_key_material(raw[newline + 1:])
+    if not body:
+        raise IdentityCredentialError(
+            "credential_payload_empty", f"credential declares {encoding} but carries no payload"
+        )
+    if any(byte > 0x7F for byte in body):
+        raise IdentityCredentialError(
+            "credential_payload_invalid", f"{encoding} payload contains a non-ASCII byte"
+        )
+
+    if encoding == "hex":
+        if not _CREDENTIAL_HEX_RE.match(body):
+            raise IdentityCredentialError(
+                "credential_payload_invalid", "hex payload must be an even number of hex digits"
+            )
+        key = bytes.fromhex(body.decode("ascii"))
+    else:
+        # Strict canonical base64: `b64decode` is lenient about stray characters,
+        # so re-encode the decoded bytes and compare before trusting them.
+        if not _CREDENTIAL_B64_RE.match(body):
+            raise IdentityCredentialError(
+                "credential_payload_invalid", "base64 payload is not canonical RFC 4648 text"
+            )
+        try:
+            key = base64.b64decode(body, validate=True)
+        except (binascii.Error, ValueError):
+            raise IdentityCredentialError(
+                "credential_payload_invalid", "base64 payload is not canonical RFC 4648 text"
+            ) from None
+        if base64.b64encode(key) != body:
+            raise IdentityCredentialError(
+                "credential_payload_invalid", "base64 payload is not canonical RFC 4648 text"
+            )
+    if not key:
+        raise IdentityCredentialError(
+            "credential_payload_empty", f"{encoding} payload decodes to zero bytes"
+        )
+    return key, encoding
+
+
 def _read_caller_secret(caller_id):
+    """Read the caller's identity secret as BYTES for use as the HMAC key.
+
+    THE ONLY READER of `{caller}.identity` on this plane. Bytes in, bytes out:
+    a versioned `MAAT-KEY/1 ...` credential is validated and decoded, and every
+    other file is legacy raw key material (what exists in production today).
+
+    The wire refusal code stays `identity_unavailable` for "there is no usable
+    credential for this caller" — the same code the missing-file case has always
+    produced — while the PRECISE reason travels in the detail (the ledger and the
+    response both carry it), so an operator can tell a wrong version from a typo
+    in the encoding without the two planes drifting apart.
+    """
     path = os.path.join(SECRETS_DIR, f"{caller_id}.identity")
     if not os.path.isabs(path) or "/../" in path:
         raise Denied("identity_unavailable", "unsafe path")
     try:
-        with open(path, "r") as f:
-            secret = f.read().strip()
+        with open(path, "rb") as f:
+            raw = f.read()
     except OSError as e:
         raise Denied("identity_unavailable", f"{caller_id}: {e.__class__.__name__}")
+    try:
+        secret, _encoding = parse_identity_credential(raw)
+    except IdentityCredentialError as e:
+        raise Denied("identity_unavailable", f"{caller_id}: {e.code}") from None
     if not secret:
         raise Denied("identity_unavailable", "empty secret")
     return secret
@@ -2502,7 +2697,12 @@ def handle_write_authorize(ent, caller_id, payload, peer=None):
     policy protected prefixes, symlink/hardlink/directory/foreign-owner
     destinations, overwrite as a CAP, content ceiling, quota projection.
     """
+    # A payload that is not text cannot describe an authorized consequence. This
+    # runs BEFORE anything is parsed, decided or minted: no authorization may be
+    # issued for a path or a string that has no UTF-8 byte representation.
+    reject_non_utf8(payload, "payload")
     req = _parse_write_payload(payload, "write_authorize")
+    reject_non_utf8(req, "payload")
     unknown = set(req) - WRITE_AUTHORIZE_KEYS
     if unknown:
         raise Denied("schema_invalid", f"unexpected keys: {sorted(unknown)}")
@@ -2716,7 +2916,11 @@ def handle_write_settle(ent, caller_id, payload):
     plane. Independent verification is a SEPARATE step performed by the runtime
     from the artifacts on disk (never from this claim).
     """
+    # Refused before the authorization is looked up, let alone burned: a
+    # settlement payload that is not text cannot name a real consequence.
+    reject_non_utf8(payload, "payload")
     req = _parse_write_payload(payload, "write_settle")
+    reject_non_utf8(req, "payload")
     unknown = set(req) - WRITE_SETTLE_KEYS
     if unknown:
         raise Denied("schema_invalid", f"unexpected keys: {sorted(unknown)}")
@@ -2876,6 +3080,51 @@ def _peer_credentials(sock):
         return None
 
 
+WRITE_PLANE_ACTIONS = ("write_file", "write_authorize", "write_settle")
+
+
+def _non_utf8_string(value, where):
+    """(field, offset, reason) of the FIRST string that is not UTF-8 encodable."""
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError as e:
+            return where, e.start, e.reason
+        return None
+    if isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            found = _non_utf8_string(item, f"{where}[{index}]")
+            if found is not None:
+                return found
+        return None
+    if isinstance(value, dict):
+        for key, item in value.items():
+            found = _non_utf8_string(key, f"{where} key")
+            if found is not None:
+                return found
+            found = _non_utf8_string(item, f"{where}.{key}")
+            if found is not None:
+                return found
+        return None
+    return None
+
+
+def reject_non_utf8(value, where="payload"):
+    """Refuse a payload value whose DECODED string is not UTF-8 text.
+
+    The wire is ASCII (`json.dumps(..., ensure_ascii=True)`), so a lone surrogate
+    escape such as "\\ud800" travels fine and decodes into a `str` that is not
+    text at all: encoding it later (a path, a filesystem call, a log line) either
+    raises deep inside an effector or — worse — silently writes U+FFFD. Refused
+    here, per FIELD, with the character offset, before any effector sees it.
+    """
+    found = _non_utf8_string(value, where)
+    if found is not None:
+        field, offset, reason = found
+        raise Denied("payload_not_utf8",
+                     f"{field} character offset {offset} is not UTF-8 ({reason})")
+
+
 def handle(req, peer=None):
     tokens = load_tokens()
     tok = req.get("token", "")
@@ -2891,6 +3140,12 @@ def handle(req, peer=None):
     payload = req.get("payload")
     # Scoped effectors — NO generic shell, NO generic fs, NO secret return.
     try:
+        if action in WRITE_PLANE_ACTIONS:
+            # THE WIRE IS TEXT; a payload that is not is refused here, before any
+            # effector sees it, so no path or string that cannot be UTF-8 encoded
+            # can reach a filesystem call or an authorization. The handlers repeat
+            # this for in-process callers (they are imported directly by tests).
+            reject_non_utf8(payload, "payload")
         if action == "echo":
             res = {"echo": payload}
         elif action == "model_infer":
@@ -2939,17 +3194,70 @@ def handle(req, peer=None):
 
 
 class Handler(socketserver.StreamRequestHandler):
+    """One request line in, one response line out — with HONEST error labelling.
+
+    A single `except Exception -> bad_request` conflated three different faults,
+    and the worst conflation was the one that mattered: an INTERNAL exception
+    raised inside an effector (a `UnicodeDecodeError` from reading a raw-binary
+    identity file as text) escaped `handle()`'s `except Denied` and was reported
+    to the caller as its own fault. Each fault now has its own code:
+
+      * `wire_encoding_invalid` — the request line is not UTF-8. Reported with
+        the BYTE OFFSET of the first invalid byte, because the wire contract is
+        ASCII (`json.dumps(..., ensure_ascii=True)`) and a non-UTF-8 byte means
+        the client encoded something it should have kept as bytes.
+      * `wire_json_invalid` — valid UTF-8 that is not exactly one JSON object.
+      * `internal_error:{Type}` — the request was well-formed and the BROKER
+        failed. Never `bad_request`: a broker fault is never the client's.
+    """
+
+    def _reply(self, resp):
+        self.wfile.write((json.dumps(resp) + "\n").encode())
+
     def handle(self):
         line = self.rfile.readline()
         if not line:
             return
         try:
-            req = json.loads(line.decode())
+            text = line.decode("utf-8")
+        except UnicodeDecodeError as e:
+            log({"event": "deny", "reason": "wire_encoding_invalid", "offset": e.start})
+            self._reply({
+                "ok": False,
+                "error": "wire_encoding_invalid",
+                "detail": f"request line byte offset {e.start} is not UTF-8 ({e.reason})",
+            })
+            return
+        try:
+            req = json.loads(text)
+        except ValueError as e:
+            log({"event": "deny", "reason": "wire_json_invalid"})
+            self._reply({
+                "ok": False,
+                "error": "wire_json_invalid",
+                "detail": f"request line is not JSON ({e.__class__.__name__})",
+            })
+            return
+        if not isinstance(req, dict):
+            log({"event": "deny", "reason": "wire_json_invalid"})
+            self._reply({
+                "ok": False,
+                "error": "wire_json_invalid",
+                "detail": f"request line must be a JSON object, got {type(req).__name__}",
+            })
+            return
+        try:
             # The connecting uid is the identity the agent plane will write as.
             resp = handle(req, peer=_peer_credentials(self.request))
-        except Exception as e:  # noqa: BLE001
-            resp = {"ok": False, "error": f"bad_request:{type(e).__name__}"}
-        self.wfile.write((json.dumps(resp) + "\n").encode())
+        except Exception as e:  # noqa: BLE001 — an INTERNAL fault, never a client error
+            log({"event": "internal_error", "reason": type(e).__name__})
+            # Type name only: an exception MESSAGE can carry secret material.
+            resp = {
+                "ok": False,
+                "error": f"internal_error:{type(e).__name__}",
+                "detail": f"{type(e).__name__} raised inside the broker",
+            }
+        self._reply(resp)
 
 
 def _recover(registry_paths):

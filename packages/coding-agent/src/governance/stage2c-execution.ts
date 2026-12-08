@@ -25,6 +25,7 @@ import {
 	type ReservationLogicalIdentity,
 } from "./action-reservation-journal.js";
 import type { EojEffectClass, ExecutionOutcomeJournal } from "./execution-outcome-journal.js";
+import type { SecretMaterial } from "./identity-credential.js";
 import type { AgentRing, EvidenceReceipt, GitMaatEvidenceLog } from "./index.js";
 import { deriveEvidenceBindingHash } from "./index.js";
 import type { ActionBinding } from "./security.js";
@@ -125,7 +126,7 @@ export interface Stage2CLayerOptions {
 	 * Composition-root secret (§6.1): ONLY used here to derive the HMAC evidence
 	 * binding hash. Never journaled, never handed to reconcilers or verifiers.
 	 */
-	identitySecret: string;
+	identitySecret: SecretMaterial;
 	/** Default lease lifetime for holder-owned leases (§8.2). */
 	leaseExpiryMs?: number;
 	/** Liveness owner fields recorded on lease_acquire (defaults to this process). */

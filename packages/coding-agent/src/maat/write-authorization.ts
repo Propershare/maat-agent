@@ -92,6 +92,7 @@ import {
 	writeSync,
 } from "node:fs";
 import { join } from "node:path";
+import { IdentityCredentialError, readIdentityKeyFile } from "../governance/identity-credential.js";
 import { signDelegationDigest } from "./delegation.js";
 
 /** Wire schema tag of the broker's authorization. */
@@ -163,6 +164,13 @@ export type WriteAuthorizationCode =
 	| "authorization_overwrite_mismatch"
 	| "authorization_replayed"
 	| "verification_key_unavailable"
+	| "credential_read_failed"
+	| "credential_empty"
+	| "credential_version_unsupported"
+	| "credential_header_invalid"
+	| "credential_encoding_unknown"
+	| "credential_payload_invalid"
+	| "credential_payload_empty"
 	| "write_state_unavailable"
 	| "write_dir_unavailable"
 	| "write_path_ancestor_invalid"
@@ -662,20 +670,29 @@ export interface WriteAuthorizationAuthority {
 }
 
 /**
- * Read the caller's existing broker secret material. Same file the broker uses
- * (`$MAAT_AGENT_SECRETS_DIR/{caller}.identity`), no fallback and no invented
- * store: an unreadable/empty secret refuses the write instead of guessing.
+ * Read the caller's EXISTING broker secret material AS BYTES. Same file the
+ * broker uses (`$MAAT_AGENT_SECRETS_DIR/{caller}.identity`), no fallback and no
+ * invented store: an unreadable/empty/mis-encoded secret refuses the write
+ * instead of guessing. The returned Buffer IS the HMAC key — no decode, no
+ * trim. The rule and the on-disk format live in ONE place (`identity-credential`)
+ * and are shared with the delegation plane, so the two cannot drift.
  */
-export function resolveVerificationSecret(authority: WriteAuthorizationAuthority): string {
+export function resolveVerificationSecret(authority: WriteAuthorizationAuthority): Buffer {
 	const path =
 		authority.secretFile ??
 		join(process.env.MAAT_AGENT_SECRETS_DIR?.trim() || DEFAULT_AGENT_SECRETS_DIR, `${authority.callerId}.identity`);
 	try {
-		const secret = readFileSync(path, "utf8").trim();
-		if (!secret) throw new WriteAuthorizationError("verification_key_unavailable", `empty secret at ${path}`);
+		const secret = readIdentityKeyFile(path);
+		if (secret.length === 0)
+			throw new WriteAuthorizationError("verification_key_unavailable", `empty secret at ${path}`);
 		return secret;
 	} catch (error) {
 		if (error instanceof WriteAuthorizationError) throw error;
+		if (error instanceof IdentityCredentialError) {
+			// Precise, structural refusal: the CREDENTIAL is wrong, and the code
+			// says how. The detail carries the path, never the secret.
+			throw new WriteAuthorizationError(error.code, error.detail);
+		}
 		throw new WriteAuthorizationError(
 			"verification_key_unavailable",
 			`${path}: ${error instanceof Error ? error.message : String(error)}`,
@@ -858,7 +875,8 @@ export function verifyWriteAuthorization(
 		);
 	}
 
-	// 2. Signature: HMAC over the digest with the caller's EXISTING secret.
+	// 2. Signature: HMAC over the digest with the caller's EXISTING secret,
+	// used as RAW BYTES (the broker keys the same bytes; see identityKeyMaterial).
 	const secret = resolveVerificationSecret(authority);
 	const expectedSignature = signDelegationDigest(digest, secret);
 	if (!safeEqualHex(expectedSignature, facts.signature)) {

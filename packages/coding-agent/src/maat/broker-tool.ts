@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { BrokerExecutionStatus } from "../governance/broker.js";
+import type { SecretMaterial } from "../governance/identity-credential.js";
 import type { EvidenceReceipt } from "../governance/index.js";
 import { computeActionHash, signBinding } from "../governance/security.js";
 import type { GovernedActionOutcome, GovernedActionService } from "./governed-actions.js";
@@ -265,7 +266,8 @@ function toState(
 export interface BrokerAgentToolOptions {
 	service: GovernedActionService;
 	actorId: string;
-	secret: string;
+	/** The caller's identity secret: BYTES (see governance/identity-credential). */
+	secret: SecretMaterial;
 	name: string;
 	label: string;
 	description: string;

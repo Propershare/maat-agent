@@ -2,6 +2,7 @@ import { join } from "node:path";
 import { Agent, type AgentMessage, type ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { clampThinkingLevel, type Message, type Model, streamSimple, supportsFastMode } from "@earendil-works/pi-ai";
 import { getAgentDir } from "../config.js";
+import { readIdentityKeyFile } from "../governance/identity-credential.js";
 import { AgentSession } from "./agent-session.js";
 import type { AgentSessionCreationOptions } from "./agent-session-services.js";
 import { formatNoModelsAvailableMessage } from "./auth-guidance.js";
@@ -346,7 +347,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		sessionManager.appendServiceTierChange(serviceTierPreference);
 	}
 
-	const { existsSync, readFileSync, appendFileSync } = await import("node:fs");
+	const { existsSync, appendFileSync } = await import("node:fs");
 	const { join: joinPath } = await import("node:path");
 	const govStateRoot = process.env.MAAT_STATE_ROOT ?? "/var/lib/maat";
 	// Constitutional authority: the requirement marker lives in a gov-owned protected path that
@@ -356,7 +357,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		| {
 				service: import("../maat/governed-actions.js").GovernedActionService;
 				actorId: string;
-				secret: string;
+				/** The signing credential: BYTES for every identity secret. */
+				secret: import("../governance/identity-credential.js").SecretMaterial;
 				authoritative?: boolean;
 				delegation?: boolean;
 				observe?: boolean;
@@ -373,8 +375,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			const { loadTrustedEffectIntents } = await import("../maat/effect-intents.js");
 			const secretPath = process.env.MAAT_PILOT_SECRET_FILE ?? joinPath(govStateRoot, "secrets/pilot-secret");
 			// Load signing credential from protected trusted-domain storage — never via env/model/logs.
-			const identitySecret = readFileSync(secretPath, "utf8").trim();
-			if (!identitySecret) throw new Error(`identity secret empty at ${secretPath}`);
+			// KEY MATERIAL IS BYTES. Reading it as text (`readFileSync(path, "utf8").trim()`)
+			// substituted U+FFFD for a non-UTF-8 byte and deleted whitespace bytes that
+			// belong to the key, so the agent plane signed with bytes the broker does not
+			// have. `readIdentityKeyFile` reads bytes, applies the ONE key-material rule
+			// (broker.py `identity_key_material`) and validates the versioned on-disk
+			// encoding; a mis-encoded credential is refused with a precise code instead
+			// of being quietly decoded.
+			const identitySecret = readIdentityKeyFile(secretPath);
+			if (identitySecret.length === 0) throw new Error(`identity secret empty at ${secretPath}`);
 			// TRUST BOUNDARY: intended-consequence declarations come ONLY from a protected
 			// operator-owned file (default /etc/maat/effect-intents.json, override
 			// MAAT_EFFECT_INTENTS_FILE for tests) and the owner commitment from the contained
@@ -387,6 +396,21 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			const trustedEffects = loadTrustedEffectIntents();
 			const { loadTrustedDelegation } = await import("../maat/delegation-config.js");
 			const trustedDelegation = loadTrustedDelegation();
+			// D10 reconciliation authority. Same trust boundary as the two loaders above:
+			// root-owned operator config + root-owned 0600 secret. Absent/unreadable/
+			// untrusted => NO reconciliation option, so the EOJ keeps refusing
+			// `reconciled` ("no attestationVerifier wired") and no fence can be cleared.
+			// The RECONCILER itself is never exposed to the session: only the composition
+			// holds it (`pilot.reconciliation`, authority-only).
+			const { loadTrustedReconciliation } = await import("../maat/reconciliation-config.js");
+			const trustedReconciliation = loadTrustedReconciliation();
+			if (!trustedReconciliation.loaded) {
+				// Fail closed, and say so: an operator who provisioned the file expects a
+				// diagnosable reason. Warnings never carry secret material.
+				for (const warning of trustedReconciliation.warnings) {
+					process.emitWarning(`[maat-reconciliation] ${warning}`);
+				}
+			}
 			const pilot = createPilotComposition({
 				actorId: process.env.MAAT_PILOT_ACTOR ?? "pilot-agent",
 				identitySecret,
@@ -400,6 +424,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				...(trustedEffects.source ? { effectIntentSource: trustedEffects.source } : {}),
 				...(trustedDelegation.loaded && trustedDelegation.caller
 					? { delegation: { caller: trustedDelegation.caller, recipients: trustedDelegation.recipients } }
+					: {}),
+				// D10: WITHOUT this line the composition builds NO Reconciler, so the
+				// outcome journal has no `attestationVerifier` and `appendReconciled`
+				// stays refused ("no attestationVerifier wired") — a fence could never
+				// be lawfully closed on the deployed path, no matter what the operator
+				// provisioned. Only a validated (loaded) config is passed; absent or
+				// untrusted config keeps the fail-closed absence above.
+				...(trustedReconciliation.loaded && trustedReconciliation.reconciliation
+					? { reconciliation: trustedReconciliation.reconciliation }
 					: {}),
 			});
 			governanceComposition = {

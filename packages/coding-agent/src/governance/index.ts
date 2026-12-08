@@ -1,16 +1,17 @@
 // biome-ignore-all lint/suspicious/noThenProperty: the Ma'at policy schema defines the rule outcome as "then".
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { mkdir } from "node:fs/promises";
-import { writeAll } from "./journal-lock.js";
 import { dirname } from "node:path";
 import type { BrokerRequest, BrokerResult } from "./broker.js";
 import { checkConfigurationAuthority } from "./configuration-authority.js";
+import { hasSecretMaterial, type SecretMaterial } from "./identity-credential.js";
 import {
 	buildExecutionIntent,
 	type ExecutionIntentJournalAppend,
 	type IntentHandoffResult,
 	journalExecutionIntentHandoff,
 } from "./intent-handoff.js";
+import { type FileLockDomain, nodeJournalIO, withFileLock, writeAll } from "./journal-lock.js";
 import {
 	type ActionBinding,
 	computeActionHash,
@@ -18,11 +19,6 @@ import {
 	signBinding,
 	validateActionSecurity,
 } from "./security.js";
-import {
-	type FileLockDomain,
-	nodeJournalIO,
-	withFileLock,
-} from "./journal-lock.js";
 
 export type AgentRing = "inner-ring" | "middle-ring" | "outer-ring";
 
@@ -104,7 +100,14 @@ export interface EvidenceInput {
 	 *   - effect_unverified : handler completed but the external effect was NOT verified
 	 *   - denied/failed/executed : legacy (old receipts keep verifying)
 	 */
-	outcome: "authorized" | "denied" | "executed" | "failed" | "effect_invoked" | "effect_verified" | "effect_unverified";
+	outcome:
+		| "authorized"
+		| "denied"
+		| "executed"
+		| "failed"
+		| "effect_invoked"
+		| "effect_verified"
+		| "effect_unverified";
 	reason: string;
 	/**
 	 * Verification basis for an effect receipt (GE-12 remediation): how the
@@ -356,7 +359,7 @@ function constantTimeHexEqual(a: string, b: string): boolean {
  * The composition root (F) holds the identity secret; the verifier comparing
  * the derived value against a receipt NEVER sees the secret (design §6.1).
  */
-export function deriveEvidenceBindingHash(identitySecret: string, binding: ActionBinding): string {
+export function deriveEvidenceBindingHash(identitySecret: SecretMaterial, binding: ActionBinding): string {
 	return createHmac("sha256", identitySecret)
 		.update([binding.actionId, binding.correlationId, binding.argumentHash, binding.signature ?? ""].join("\n"))
 		.digest("hex");
@@ -387,7 +390,8 @@ export function verifyEvidencePair(receipt: EvidenceReceipt, expected: EvidenceP
 	if (receipt.correlationId !== expected.correlationId) mismatches.push("correlationId");
 	if (receipt.attemptId !== expected.attemptId) mismatches.push("attemptId");
 	if (expected.epoch !== undefined && receipt.epoch !== expected.epoch) mismatches.push("epoch");
-	if (!receipt.bindingHash || !constantTimeHexEqual(receipt.bindingHash, expected.bindingHash)) mismatches.push("bindingHash");
+	if (!receipt.bindingHash || !constantTimeHexEqual(receipt.bindingHash, expected.bindingHash))
+		mismatches.push("bindingHash");
 	return { ok: mismatches.length === 0, mismatches };
 }
 
@@ -488,7 +492,9 @@ export class GitMaatEvidenceLog {
 			this.records.push(receipt);
 			const checked = this.verifyChain(this.records);
 			if (!checked.valid) {
-				throw new Error(`evidence log tampering: chain invalid immediately after append at record ${checked.brokenAt}`);
+				throw new Error(
+					`evidence log tampering: chain invalid immediately after append at record ${checked.brokenAt}`,
+				);
 			}
 			return receipt;
 		});
@@ -596,7 +602,9 @@ export class GitMaatEvidenceLog {
 					await this.quarantineTail(rawLines, index, "torn_tail:malformed_final_line");
 					return this.reloadUnderLock();
 				}
-				throw new Error(`evidence log tampering: malformed line at ${index + 1}; escalate (middle content is never rewritten)`);
+				throw new Error(
+					`evidence log tampering: malformed line at ${index + 1}; escalate (middle content is never rewritten)`,
+				);
 			}
 			if (parsed.sequence !== index + 1) {
 				if (isLast) {
@@ -670,7 +678,7 @@ export interface BrokerExecution {
 	execute(request: BrokerRequest, operation: () => Promise<unknown> | unknown): Promise<BrokerResult>;
 }
 
-function computeBindingHash(identitySecret: string, binding: ActionBinding): string {
+function computeBindingHash(identitySecret: SecretMaterial, binding: ActionBinding): string {
 	return createHmac("sha256", identitySecret)
 		.update([binding.actionId, binding.correlationId, binding.argumentHash, binding.signature ?? ""].join("\n"))
 		.digest("hex");
@@ -849,7 +857,7 @@ export class GovernedToolRuntime {
 			return await this.deniedResult(authorized, request, "Security broker is required");
 		}
 		const security = this.options.security;
-		if (!security?.identitySecret) {
+		if (!security || !hasSecretMaterial(security.identitySecret)) {
 			return await this.deniedResult(authorized, request, "identity binding secret is not configured");
 		}
 		const binding = request.security ?? this.createBinding(request);
@@ -926,7 +934,7 @@ export class GovernedToolRuntime {
 
 	private createBinding(request: GovernedToolRequest): ActionBinding | undefined {
 		const security = this.options.security;
-		if (!security?.identitySecret) return undefined;
+		if (!security || !hasSecretMaterial(security.identitySecret)) return undefined;
 		const ttl = Math.min(5_000, security.maxTtlMs);
 		if (ttl <= 0) return undefined;
 		const now = Date.now();

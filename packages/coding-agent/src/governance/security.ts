@@ -1,4 +1,5 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import type { SecretMaterial } from "./identity-credential.js";
 import type { AgentRing, GovernedToolRequest } from "./index.js";
 
 export interface DelegationGrant {
@@ -39,7 +40,8 @@ export class InMemoryReplayStore implements ReplayStore {
 }
 
 export interface SecurityConfig {
-	identitySecret: string;
+	/** The signing credential: BYTES for every identity secret (see identity-credential.ts). */
+	identitySecret: SecretMaterial;
 	maxTtlMs: number;
 	clock?: () => number;
 	replayStore?: ReplayStore;
@@ -74,7 +76,7 @@ export function computeActionHash(toolName: string, resource: string, params: un
 	return "sha256:" + createHash("sha256").update(stableStringify({ toolName, resource, params })).digest("hex");
 }
 
-export function signBinding(binding: UnsignedActionBinding, secret: string): string {
+export function signBinding(binding: UnsignedActionBinding, secret: SecretMaterial): string {
 	return createHmac("sha256", secret).update(stableStringify(binding)).digest("hex");
 }
 

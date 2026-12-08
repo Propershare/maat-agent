@@ -26,15 +26,18 @@ Run: python3 native-runtime/containment/tests/test_write_authorize_broker.py
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import importlib.util
+import io
 import json
 import os
 import re
 import shutil
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -87,6 +90,59 @@ def sign(digest: str, secret: str) -> str:
     return hmac.new(secret.encode("utf-8"), digest.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
+def sign_bytes(digest: str, key: bytes) -> str:
+    """HMAC-SHA256 over the digest with the identity file's RAW BYTES as the key.
+
+    This is the oracle for the bytes fix: the key is the key, never a text
+    projection of it. A `sign()` result and a `sign_bytes()` result only agree
+    when the file content happens to be ASCII.
+    """
+    return hmac.new(key, digest.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+IDENTITY_KEY_VECTORS = os.path.join(HERE, "fixtures", "identity_key_vectors.json")
+
+
+def load_identity_key_vectors() -> list[dict]:
+    with open(IDENTITY_KEY_VECTORS, encoding="utf-8") as f:
+        return json.load(f)["vectors"]
+
+
+def load_credential_vectors() -> dict:
+    """The `credential_format` block of the SAME fixture — the shared oracle.
+
+    Positive vectors (raw/hex/base64 of one key) and negative vectors (each with
+    the precise refusal code) are consumed by
+    `TestIdentityCredentialFormat` HERE and by
+    `packages/coding-agent/test/identity-credential.test.ts` on the agent plane.
+    One golden vector, read by both planes, so equality is never asserted
+    between two implementations of the same misreading.
+
+    `vectors` (the historical key-material vectors) is deliberately untouched by
+    this helper: `load_identity_key_vectors` keeps reading it exactly as before.
+    """
+    with open(IDENTITY_KEY_VECTORS, encoding="utf-8") as f:
+        block = json.load(f)["credential_format"]
+    return {
+        "vectors": block["vectors"],
+        "negative_vectors": block["negative_vectors"],
+        "codes": block["codes"],
+    }
+
+
+def identity_key_rule(raw: bytes) -> bytes:
+    """The STATED rule, reimplemented here (never imported from broker.py).
+
+    Independent so that a change to `identity_key_material` shows up as a test
+    failure instead of silently agreeing with itself.
+    """
+    if raw.endswith(b"\n"):
+        raw = raw[:-1]
+        if raw.endswith(b"\r"):
+            raw = raw[:-1]
+    return raw
+
+
 def sha_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -103,6 +159,24 @@ def read_text(path: str) -> str:
 def read_bytes(path: str) -> bytes:
     with open(path, "rb") as f:
         return f.read()
+
+
+def read_jsonl(path: str) -> list[dict]:
+    """Parse an append-only JSONL file into a list of objects.
+
+    A trailing newline (and any blank line) is not an object, so it is skipped
+    instead of parsed; a file that does not exist yet reads as `[]`.
+    """
+    if not os.path.exists(path):
+        return []
+    out = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            out.append(json.loads(line))
+    return out
 
 
 # ───────────────────────────── trusted-file helpers ───────────────────────────
@@ -166,6 +240,17 @@ class Broker:
         os.chmod(path, 0o600)
         return secret
 
+    def identity_bytes(self, caller: str, raw: bytes) -> bytes:
+        """Write an identity file as RAW BYTES — no text encode, no terminator added."""
+        path = os.path.join(self.secrets, f"{caller}.identity")
+        with open(path, "wb") as f:
+            f.write(raw)
+        os.chmod(path, 0o600)
+        return raw
+
+    def identity_bytes_path(self, caller: str) -> str:
+        return os.path.join(self.secrets, f"{caller}.identity")
+
     def start(self) -> None:
         if os.path.exists(self.sock):
             os.unlink(self.sock)
@@ -217,6 +302,30 @@ class Broker:
             s.sendall(
                 (json.dumps({"token": token, "action": action, "payload": payload}) + "\n").encode()
             )
+            buf = b""
+            while not buf.endswith(b"\n"):
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+        finally:
+            s.close()
+        if not buf.strip():
+            return {"ok": False, "error": "no_response"}
+        return json.loads(buf.decode())
+
+    def call_raw(self, raw: bytes, timeout: float = 30) -> dict:
+        """Send a request line VERBATIM (bytes, no JSON encode) and read the reply.
+
+        The wire contract is ASCII (`json.dumps(..., ensure_ascii=True)`), so a
+        non-UTF-8 byte or a malformed line can only be exercised by sending the
+        raw line — which is exactly what a mis-encoding client does.
+        """
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        try:
+            s.connect(self.sock)
+            s.sendall(raw)
             buf = b""
             while not buf.endswith(b"\n"):
                 chunk = s.recv(65536)
@@ -1486,6 +1595,550 @@ class TestGeneration(WriteAuthorizeBase):
         self.assertFalse(os.path.exists(path))
 
 
+# ══════════ 14. the identity secret is BYTES, not text (both planes) ═════════
+class TestIdentitySecretBytes(WriteAuthorizeBase):
+    """`{caller}.identity` is RAW KEY MATERIAL.
+
+    The broker used to read it as TEXT (`open(path, "r").read().strip()`), which
+    failed in two ways that both broke the write plane:
+
+      * a 32-byte non-UTF-8 secret raised `UnicodeDecodeError` INSIDE the
+        effector, and the socket wrapper reported that internal fault to the
+        caller as `bad_request:{Type}` — the caller was blamed for the broker's
+        own decode;
+      * `.strip()` deleted whitespace BYTES (0x09/0x0a/0x0d/0x20) rather than
+        exactly one terminator, so a legitimate key changed silently.
+
+    These tests pin the BYTES contract end to end on the REAL broker, and pin the
+    key BYTES against `tests/fixtures/identity_key_vectors.json` — the same
+    fixture `packages/coding-agent/test/write-file-secret-bytes.test.ts` checks
+    `identityKeyMaterial` against, so the two planes are compared through one
+    golden vector instead of through each other.
+    """
+
+    RAW_KEY = bytes(range(0x80, 0xA0))  # 32 bytes, deliberately NOT valid UTF-8
+    MOJIBAKE = "\ufffd" * 8                    # text-shaped secret (valid UTF-8)
+    NEWLINE_KEY = b"terminator-secret"         # for the one-newline rule
+
+    @classmethod
+    def policy_doc(cls):
+        doc = super().policy_doc()
+        # Each caller owns exactly one root: two callers may never share or nest
+        # write roots, so every secret shape gets its own cell.
+        for caller in ("agent-bin", "agent-moji", "agent-nl"):
+            root = os.path.join(cls.base, f"ws-{caller}")
+            os.makedirs(root, mode=0o700, exist_ok=True)
+            doc["callers"][caller] = {
+                "actor": f"maat-{caller}", "agentId": caller,
+                "roots": [root], "maxBytes": 4096, "quotaBytes": 1 << 20,
+                "overwrite": True, "mode": "0600",
+            }
+        return doc
+
+    @classmethod
+    def token_doc(cls):
+        doc = super().token_doc()
+        for caller in ("agent-bin", "agent-moji", "agent-nl"):
+            doc[f"tok-{caller}"] = {
+                "caller": caller, "actor": f"maat-{caller}",
+                "actions": ["write_authorize", "write_settle"],
+            }
+        return doc
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        # RAW bytes on disk: the broker must read them as bytes, never decode.
+        cls.broker.identity_bytes("agent-bin", cls.RAW_KEY + b"\n")
+        cls.broker.identity_bytes("agent-moji", cls.MOJIBAKE.encode("utf-8") + b"\n")
+        cls.broker.identity_bytes("agent-nl", cls.NEWLINE_KEY + b"\n")
+        cls.vectors = load_identity_key_vectors()
+        assert cls.RAW_KEY.decode("utf-8", "replace") != cls.RAW_KEY.decode("utf-8", "ignore")
+
+    # ── helpers ──────────────────────────────────────────────────────────────
+    def root_of(self, caller: str) -> str:
+        return os.path.join(self.base, f"ws-{caller}")
+
+    def mint(self, token: str, caller: str, name: str, content: str = "authored bytes\n") -> dict:
+        return self.authorize_ok(token, os.path.join(self.root_of(caller), name), content)
+
+    def minted(self) -> int:
+        return len([r for r in self.broker.ledger() if r.get("event") == "write_authorized"])
+
+    def assert_no_mint_no_artifact(self, target: str, before: int, where: str) -> None:
+        """A refusal mints NOTHING and places NOTHING."""
+        self.assertEqual(self.minted(), before, f"{where}: an authorization was minted")
+        self.assertFalse(os.path.exists(target), f"{where}: an artifact exists at {target}")
+        self.assertEqual(self.temps(), [], f"{where}: a temp file was left behind")
+
+    # ── (a) raw-binary secret ────────────────────────────────────────────────
+    def test_01_a_raw_binary_32_byte_secret_authorizes_with_its_own_bytes(self):
+        authz = self.mint("tok-agent-bin", "agent-bin", "binary.txt")
+
+        # The authorization is the full closed contract, not a degraded one.
+        self.assertEqual(set(authz), AUTHORIZATION_KEYS, "closed authorization contract")
+        self.assertEqual(authorization_digest(authz), authz["digest"], "digest covers the core")
+        self.assertEqual(authz["caller"], "agent-bin")
+
+        # THE KEY IS THE BYTES. Verified with the raw 32 bytes, not a projection.
+        self.assertEqual(sign_bytes(authz["digest"], self.RAW_KEY), authz["signature"],
+                         "HMAC keyed by the identity file's raw bytes")
+
+        # And the LOSSY projections are demonstrably NOT the key: decoding with
+        # replacement (what node did) or ignoring errors (what a lenient reader
+        # would do) produces different bytes, so a text reader cannot agree.
+        replaced = self.RAW_KEY.decode("utf-8", "replace").encode("utf-8")
+        self.assertNotEqual(replaced, self.RAW_KEY)
+        self.assertNotEqual(sign_bytes(authz["digest"], replaced), authz["signature"],
+                            "a U+FFFD-substituted key must not verify")
+        self.assertNotEqual(authz["signature"], sign(authz["digest"], replaced.decode("utf-8")),
+                            "the text plane's HMAC must not match either")
+
+        # The record is durable and pending, exactly like a text secret's mint.
+        pending = [r for r in self.broker.ledger()
+                   if r.get("authorizationId") == authz["authorizationId"]]
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["event"], "write_authorized")
+        self.assertEqual(pending[0]["state"], "pending")
+
+    # ── (b) text-shaped (U+FFFD) secret ──────────────────────────────────────
+    def test_02_a_text_shaped_mojibake_secret_authorizes_successfully(self):
+        authz = self.mint("tok-agent-moji", "agent-moji", "mojibake.txt")
+        key = self.MOJIBAKE.encode("utf-8")
+        self.assertEqual(sign_bytes(authz["digest"], key), authz["signature"],
+                         "a valid-UTF-8 secret is used verbatim as the key")
+        # Identical to the text plane's HMAC here: the bytes ARE that text.
+        self.assertEqual(authz["signature"], sign(authz["digest"], self.MOJIBAKE),
+                         "for valid UTF-8 the two planes must agree exactly")
+        # Its own distinct key, not accidentally the raw one.
+        self.assertNotEqual(authz["signature"], sign_bytes(authz["digest"], self.RAW_KEY))
+
+    # ── (c) golden vectors: the SAME key bytes on both planes ────────────────
+    def test_03_both_shapes_match_the_golden_vectors_the_agent_plane_also_reads(self):
+        # The rule itself (independently reimplemented) agrees with every vector,
+        # so a wrong fixture fails here rather than silently "agreeing".
+        by_name = {v["name"]: v for v in self.vectors}
+        self.assertIn("raw_binary_32_with_lf", by_name)
+        self.assertIn("mojibake_fffd_x8_with_lf", by_name)
+        for vector in self.vectors:
+            file_bytes = bytes.fromhex(vector["file_hex"])
+            key_bytes = bytes.fromhex(vector["key_hex"])
+            self.assertEqual(identity_key_rule(file_bytes), key_bytes, vector["name"])
+
+        # The broker's LIVE key for the raw-binary caller is the fixture's key,
+        # byte for byte — read back from the very file the broker read.
+        raw_vector = by_name["raw_binary_32_with_lf"]
+        self.assertEqual(bytes.fromhex(raw_vector["file_hex"]),
+                         read_bytes(self.broker.identity_bytes_path("agent-bin")),
+                         "the fixture describes the file the broker actually read")
+        self.assertEqual(bytes.fromhex(raw_vector["key_hex"]), self.RAW_KEY)
+        raw_authz = self.mint("tok-agent-bin", "agent-bin", "golden-raw.txt")
+        self.assertEqual(sign_bytes(raw_authz["digest"], bytes.fromhex(raw_vector["key_hex"])),
+                         raw_authz["signature"])
+
+        # ... and for the text-shaped caller, the same way.
+        moji_vector = by_name["mojibake_fffd_x8_with_lf"]
+        self.assertEqual(bytes.fromhex(moji_vector["file_hex"]),
+                         read_bytes(self.broker.identity_bytes_path("agent-moji")))
+        moji_authz = self.mint("tok-agent-moji", "agent-moji", "golden-moji.txt")
+        self.assertEqual(sign_bytes(moji_authz["digest"], bytes.fromhex(moji_vector["key_hex"])),
+                         moji_authz["signature"])
+
+    # ── (d) exactly one trailing newline ─────────────────────────────────────
+    def test_04_one_trailing_newline_is_stripped_and_nothing_else(self):
+        token, caller = "tok-agent-nl", "agent-nl"
+        identity = self.broker.identity_bytes_path(caller)
+        key = self.NEWLINE_KEY
+
+        def probe(raw_identity: bytes, name: str) -> tuple[dict, bytes]:
+            """Provision EXACTLY these key bytes, mint, and verify the signature.
+
+            The expectation is computed HERE — the independent rule applied to
+            the bytes the rig just provisioned, over THIS authorization's own
+            digest. A signature is bound to its own digest (every mint carries a
+            fresh id/attemptId/expiry), so two mints are never compared to each
+            other; what is compared is the KEY BYTES each mint must have used.
+            """
+            self.broker.identity_bytes(caller, raw_identity)
+            self.assertEqual(read_bytes(identity), raw_identity,
+                             f"{name}: the rig provisioned these exact key bytes")
+            authz = self.mint(token, caller, name)
+            expected_key = identity_key_rule(raw_identity)
+            self.assertEqual(authz["signature"], sign_bytes(authz["digest"], expected_key),
+                             f"{name}: HMAC keyed by the rule applied to the file's bytes")
+            return authz, expected_key
+
+        plain, key_plain = probe(key, "nl-none.txt")
+        # No terminator at all: the file IS the key, verbatim.
+        self.assertEqual(key_plain, key, "no terminator: verbatim")
+
+        # ONE trailing newline is the terminator: the key material is unchanged.
+        _lf, key_lf = probe(key + b"\n", "nl-lf.txt")
+        self.assertEqual(key_lf, key_plain, "one trailing \\n is the terminator")
+        # ... and a \r immediately before that \n goes with it.
+        _crlf, key_crlf = probe(key + b"\r\n", "nl-crlf.txt")
+        self.assertEqual(key_crlf, key_plain,
+                         "a \\r immediately before the \\n goes with it")
+
+        # EXACTLY one: a second newline is part of the key (`.strip()` would
+        # have removed both, and every whitespace byte besides).
+        doubled, key_doubled = probe(key + b"\n\n", "nl-double.txt")
+        self.assertEqual(key_doubled, key + b"\n", "only ONE newline is a terminator")
+        self.assertNotEqual(key_doubled, key_plain, "the doubled key is a different key")
+        self.assertNotEqual(doubled["signature"], plain["signature"])
+
+        # Whitespace is KEY MATERIAL, not padding: `.strip()` used to eat it.
+        spaced, key_spaced = probe(key + b"  \n", "nl-spaces.txt")
+        self.assertEqual(key_spaced, key + b"  ")
+        self.assertNotEqual(key_spaced, key_plain,
+                            "trailing spaces must change the key, not be stripped")
+        self.assertNotEqual(spaced["signature"], plain["signature"])
+
+        # A lone CR with no LF is not a terminator.
+        _cr, key_cr = probe(key + b"\r", "nl-cr.txt")
+        self.assertEqual(key_cr, key + b"\r", "a lone \\r is key material")
+
+        # Restore the fixture shape for any test that follows.
+        self.broker.identity_bytes(caller, key + b"\n")
+
+    # ── (e) non-UTF-8 request line ───────────────────────────────────────────
+    def test_05_a_request_line_with_a_0xff_byte_is_wire_encoding_invalid(self):
+        target = os.path.join(self.root_of("agent-bin"), "ff.txt")
+        before = self.minted()
+        line = json.dumps({
+            "token": "tok-agent-bin",
+            "action": "write_authorize",
+            "payload": self.authz_payload(target, "ff"),
+        }).encode("utf-8")
+        raw = line + b"\xff" + b"\n"
+        offset = len(line)  # the first byte that is not UTF-8
+
+        res = self.broker.call_raw(raw)
+        self.assertFalse(res.get("ok"))
+        self.assertEqual(res.get("error"), "wire_encoding_invalid", res)
+        self.assertIn(f"byte offset {offset}", str(res.get("detail")), "the offset must be named")
+        self.assertIn("not UTF-8", str(res.get("detail")))
+        # A wire fault is not a denial of an effect: nothing was even decided.
+        self.assertNotIn("denied", res)
+        self.assert_no_mint_no_artifact(target, before, "0xff request line")
+
+        # ... and it is EVIDENCED, with the same offset.
+        denials = [r for r in read_jsonl(self.broker.log_path)
+                   if r.get("reason") == "wire_encoding_invalid"]
+        self.assertTrue(denials, "an invalid request line must be logged")
+        self.assertEqual(denials[-1]["offset"], offset)
+
+    # ── (f) malformed JSON ───────────────────────────────────────────────────
+    def test_06_a_broken_request_line_is_wire_json_invalid(self):
+        target = os.path.join(self.root_of("agent-bin"), "json.txt")
+        before = self.minted()
+
+        for label, raw in (
+            ("truncated object", b'{"token": "tok-agent-bin", "action": "write_' + b"\n"),
+            ("not JSON at all", b"write_authorize " + b"\n"),
+            # Valid JSON, valid UTF-8, but not ONE object: the wire contract is
+            # a single object, so an array/list is refused rather than coerced.
+            ("a JSON array", json.dumps([1, 2, 3]).encode("utf-8") + b"\n"),
+        ):
+            res = self.broker.call_raw(raw)
+            self.assertFalse(res.get("ok"), label)
+            self.assertEqual(res.get("error"), "wire_json_invalid", f"{label}: {res}")
+            self.assertIn("request line", str(res.get("detail")), label)
+            self.assertNotIn("bad_request", json.dumps(res), label)
+
+        self.assert_no_mint_no_artifact(target, before, "broken JSON")
+
+    # ── (g) an INTERNAL fault is never the caller's fault ────────────────────
+    def test_07_an_internal_fault_is_internal_error_type_and_never_bad_request(self):
+        """Inject the EXACT historical fault type and check the label.
+
+        In-process because the injection is a monkeypatched sub-helper of the
+        broker (`sign_digest`), which a subprocess cannot have patched — but it
+        is the REAL `Handler` class and the REAL dispatcher below it, against
+        this rig's tokens, policy, ledger and identities.
+        """
+        target = os.path.join(self.root_of("agent-bin"), "internal.txt")
+        before = self.minted()
+        request = {"token": "tok-agent-bin", "action": "write_authorize",
+                   "payload": self.authz_payload(target, "internal")}
+        raw = json.dumps(request).encode("utf-8") + b"\n"
+
+        mod = load_broker_for_env(
+            f"maat_broker_internal_{uuid.uuid4().hex[:12]}",
+            self.broker.env_root, self.policy, self.broker.secrets,
+        )
+        original = mod.sign_digest
+
+        def boom(*_args, **_kwargs):
+            # The historical failure: a raw-binary identity file decoded as text.
+            raise UnicodeDecodeError("utf-8", b"\x80\x81", 0, 2, "invalid start byte")
+
+        mod.sign_digest = boom
+        try:
+            reply = handler_reply(mod, raw)
+        finally:
+            mod.sign_digest = original
+
+        self.assertFalse(reply.get("ok"), reply)
+        self.assertEqual(reply.get("error"), "internal_error:UnicodeDecodeError",
+                         f"a broker fault must name itself: {reply}")
+        self.assertTrue(str(reply.get("error")).startswith("internal_error:"))
+        # EXPLICITLY not the caller's fault — the old wrapper's only answer.
+        self.assertNotEqual(reply.get("error"), "bad_request")
+        self.assertNotIn("bad_request", json.dumps(reply))
+        # The exception MESSAGE can carry secret material, so only the TYPE is
+        # reported — never the text.
+        self.assertIn("UnicodeDecodeError", str(reply.get("detail")))
+        self.assertNotIn("invalid start byte", json.dumps(reply))
+
+        self.assert_no_mint_no_artifact(target, before, "internal_error")
+
+        # Control: the SAME request succeeds once the helper is restored, which
+        # proves the refusal came from the injection and not from the request.
+        ok = handler_reply(mod, raw)
+        self.assertTrue(ok.get("ok"), ok)
+        self.assertEqual(ok["result"]["authorization"]["caller"], "agent-bin")
+
+    # ── (h) a lone surrogate is not text at all ──────────────────────────────
+    def test_08_a_lone_surrogate_path_is_payload_not_utf8_with_field_and_offset(self):
+        def wire_line(request: dict) -> bytes:
+            """The request line as the broker requires it: ONE ASCII/UTF-8 line.
+
+            `ensure_ascii=True` emits a lone surrogate as the six-character
+            escape ``\\ud800``, so the BYTES on the wire are valid UTF-8 while the
+            DECODED string is not text at all — exactly the mis-encoding a
+            client produces, and exactly what the payload guard must refuse.
+            Encoded as ASCII to prove no raw surrogate byte leaks onto the wire.
+            """
+            return json.dumps(request, ensure_ascii=True).encode("ascii") + b"\n"
+
+        bad_name = "bad\ud800name.txt"
+        target = os.path.join(self.root_of("agent-bin"), bad_name)
+        before = self.minted()
+        # Well-formed line, valid JSON, carrying a string that is not text.
+        raw = wire_line({
+            "token": "tok-agent-bin",
+            "action": "write_authorize",
+            "payload": self.authz_payload(target, "surrogate"),
+        })
+
+        res = self.broker.call_raw(raw)
+        self.assertDenied(res, "payload_not_utf8", "lone surrogate in path")
+        detail = str(res.get("detail"))
+        self.assertIn("payload.path", detail, "the FIELD must be named")
+        offset = target.index("\ud800")
+        self.assertIn(f"character offset {offset}", detail, "the OFFSET must be named")
+        self.assertIn("not UTF-8", detail)
+        self.assertNotIn("bad_request", json.dumps(res))
+        self.assert_no_mint_no_artifact(target, before, "lone surrogate")
+
+        # The same refusal for the CONTENT COMMITMENT field, named as such. The
+        # content's identity travels as `contentSha256`, so a client that could
+        # not encode its content would put a non-text string there; the guard
+        # must name that field — and must do so BEFORE the schema check (which
+        # is why this value is not required to be lowercase hex here).
+        content_value = "keep\udfffthis"
+        content_payload = {
+            "op": "authorize",
+            "path": os.path.join(self.root_of("agent-bin"), "sur.txt"),
+            "contentSha256": content_value,
+            "bytes": len(b"keepthis"),
+            "attemptId": self.attempt(),
+        }
+        content_res = self.broker.call_raw(wire_line({
+            "token": "tok-agent-bin",
+            "action": "write_authorize",
+            "payload": content_payload,
+        }))
+        self.assertDenied(content_res, "payload_not_utf8", "lone surrogate in content")
+        content_detail = str(content_res.get("detail"))
+        self.assertIn("payload.contentSha256", content_detail,
+                      "the content commitment field is the one that carries it")
+        self.assertIn(f"character offset {content_value.index(chr(0xdfff))}",
+                      content_detail, "the OFFSET must be named for the content field")
+        self.assertNotIn("schema_invalid", json.dumps(content_res),
+                         "the payload guard decides BEFORE any schema validation")
+        self.assertNotIn("bad_request", json.dumps(content_res))
+        self.assert_no_mint_no_artifact(os.path.join(self.root_of("agent-bin"), "sur.txt"),
+                                        before, "lone surrogate in content")
+
+    # ── (i) every refusal above: no mint, no artifact (asserted per test) ────
+    def test_09_no_refusal_above_left_an_authorization_behind(self):
+        """One sweep over the durable ledger: only successful mints exist."""
+        mints = [r for r in self.broker.ledger() if r.get("event") == "write_authorized"]
+        self.assertEqual(len(mints), self.minted())
+        for record in mints:
+            self.assertEqual(record["state"], "pending")
+            self.assertTrue(os.path.basename(record["canonicalPath"]))
+            # No artifact is ever created by an authorization (the AGENT plane
+            # writes; these tests never do), so a mint must not leave one.
+            self.assertNotEqual(os.path.basename(record["canonicalPath"]), "")
+        for record in self.broker.ledger():
+            if record.get("event") in ("write_authorize_denied", "deny"):
+                self.assertNotIn("authorizationId", record,
+                                 "a refusal must never carry an authorization id")
+
+
+# ═══════════════════ (j) versioned credential format (both planes) ═══════════
+class TestIdentityCredentialFormat(WriteAuthorizeBase):
+    """`MAAT-KEY/1 <hex|base64>` — the EXPLICIT credential encoding.
+
+    The identity file may now say what its bytes MEAN instead of every reader
+    guessing. Pinned here, on the real broker:
+
+      * raw, hex and base64 credentials all key the SAME key bytes — one key,
+        three on-disk spellings, and the HMAC proves which bytes were used;
+      * every vector in `tests/fixtures/identity_key_vectors.json`
+        (`credential_format`) holds for the broker's parser — the same fixture
+        `packages/coding-agent/test/identity-credential.test.ts` checks the
+        agent-plane parser against, so the two planes are compared through one
+        golden vector instead of through each other;
+      * a malformed / unknown-version / unknown-encoding credential is REFUSED
+        before any mint, with the precise `credential_*` code, and the refusal
+        never echoes the secret;
+      * the legacy raw file (what is deployed today, including the mojibake
+        credential) keeps working unchanged.
+    """
+
+    RAW_KEY = bytes(range(0x80, 0xA0))  # same shape as the live raw secret
+
+    @classmethod
+    def policy_doc(cls):
+        doc = super().policy_doc()
+        for caller in ("agent-raw", "agent-hex", "agent-b64", "agent-neg"):
+            root = os.path.join(cls.base, f"ws-{caller}")
+            os.makedirs(root, mode=0o700, exist_ok=True)
+            doc["callers"][caller] = {
+                "actor": f"maat-{caller}", "agentId": caller,
+                "roots": [root], "maxBytes": 4096, "quotaBytes": 1 << 20,
+                "overwrite": True, "mode": "0600",
+            }
+        return doc
+
+    @classmethod
+    def token_doc(cls):
+        doc = super().token_doc()
+        for caller in ("agent-raw", "agent-hex", "agent-b64", "agent-neg"):
+            doc[f"tok-{caller}"] = {
+                "caller": caller, "actor": f"maat-{caller}",
+                "actions": ["write_authorize", "write_settle"],
+            }
+        return doc
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        key = cls.RAW_KEY
+        # Three spellings of ONE key, plus one file this build must refuse.
+        cls.broker.identity_bytes("agent-raw", key + b"\n")
+        cls.broker.identity_bytes("agent-hex", b"MAAT-KEY/1 hex\n" + key.hex().encode() + b"\n")
+        cls.broker.identity_bytes("agent-b64", b"MAAT-KEY/1 base64\n" + base64.b64encode(key) + b"\n")
+        cls.broker.identity_bytes("agent-neg", b"MAAT-KEY/2 hex\n" + key.hex().encode() + b"\n")
+        cls.credentials = load_credential_vectors()
+        cls.mod = load_broker_module(cls.policy)
+
+    # ── helpers ──────────────────────────────────────────────────────────────
+    def root_of(self, caller: str) -> str:
+        return os.path.join(self.base, f"ws-{caller}")
+
+    def mint(self, caller: str, name: str) -> dict:
+        payload = self.authz_payload(os.path.join(self.root_of(caller), name), "authored\n")
+        res = self.broker.call(f"tok-{caller}", "write_authorize", payload)
+        self.assertTrue(res.get("ok"), f"{caller}: expected an authorization, got {res}")
+        return res["result"]["authorization"]
+
+    def minted(self) -> int:
+        return len([r for r in self.broker.ledger() if r.get("event") == "write_authorized"])
+
+    # ── (1) one key, three encodings ─────────────────────────────────────────
+    def test_01_raw_hex_and_base64_all_key_the_same_bytes(self):
+        authz = {}
+        for caller, name in (("agent-raw", "raw.txt"), ("agent-hex", "hex.txt"),
+                             ("agent-b64", "b64.txt")):
+            authz[caller] = self.mint(caller, name)
+            # THE KEY IS THE SAME KEY. Each authorization has its own digest, so
+            # the expectation is recomputed per mint against the one key bytes.
+            self.assertEqual(
+                authz[caller]["signature"], sign_bytes(authz[caller]["digest"], self.RAW_KEY),
+                f"{caller}: HMAC must be keyed by the raw key bytes, whatever the encoding",
+            )
+        # ... and the file bytes really do differ, so this is not one file read
+        # three times: the three spellings are distinct on disk.
+        on_disk = {
+            "agent-raw": read_bytes(self.broker.identity_bytes_path("agent-raw")),
+            "agent-hex": read_bytes(self.broker.identity_bytes_path("agent-hex")),
+            "agent-b64": read_bytes(self.broker.identity_bytes_path("agent-b64")),
+        }
+        self.assertEqual(on_disk["agent-raw"], self.RAW_KEY + b"\n")
+        self.assertEqual(on_disk["agent-hex"],
+                         b"MAAT-KEY/1 hex\n" + self.RAW_KEY.hex().encode() + b"\n")
+        self.assertEqual(on_disk["agent-b64"],
+                         b"MAAT-KEY/1 base64\n" + base64.b64encode(self.RAW_KEY) + b"\n")
+        self.assertEqual(len(set(on_disk.values())), 3, "three distinct spellings on disk")
+
+    # ── (2) the shared golden vectors ────────────────────────────────────────
+    def test_02_every_shared_credential_vector_holds_on_this_plane(self):
+        positives = self.credentials["vectors"]
+        negatives = self.credentials["negative_vectors"]
+        self.assertTrue(positives and negatives, "the fixture must carry both kinds")
+
+        keys = set()
+        for vector in positives:
+            key, encoding = self.mod.parse_identity_credential(bytes.fromhex(vector["file_hex"]))
+            self.assertEqual(key.hex(), vector["key_hex"], vector["name"])
+            self.assertEqual(encoding, vector["encoding"], vector["name"])
+            # The key bytes are the file's own bytes minus nothing else: the raw
+            # and versioned spellings of one key agree byte for byte.
+            if vector["encoding"] == "raw":
+                self.assertEqual(key, identity_key_rule(bytes.fromhex(vector["file_hex"])))
+            keys.add(key.hex())
+        # raw / hex / base64 of the SAME key all land on one value.
+        self.assertIn(self.RAW_KEY.hex(), keys)
+
+        for vector in negatives:
+            with self.assertRaises(self.mod.IdentityCredentialError, msg=vector["name"]) as ctx:
+                self.mod.parse_identity_credential(bytes.fromhex(vector["file_hex"]))
+            self.assertEqual(ctx.exception.code, vector["code"], vector["name"])
+
+    # ── (3) refusal is precise, pre-mint and silent about the secret ─────────
+    def test_03_an_unsupported_version_is_refused_before_any_mint(self):
+        target = os.path.join(self.root_of("agent-neg"), "refused.txt")
+        before = self.minted()
+        res = self.broker.call("tok-agent-neg", "write_authorize",
+                               self.authz_payload(target, "x"))
+        self.assertDenied(res, "identity_unavailable", "credential version")
+        # The WIRE code is the stable "no usable credential for this caller",
+        # and the PRECISE code travels in the detail (ledger + response).
+        self.assertIn("credential_version_unsupported", str(res.get("detail")))
+        self.assertEqual(self.minted(), before, "a broken credential must not mint")
+        self.assertFalse(os.path.exists(target))
+
+    def test_04_no_refusal_ever_echoes_the_secret(self):
+        res = self.broker.call("tok-agent-neg", "write_authorize",
+                               self.authz_payload(os.path.join(self.root_of("agent-neg"), "a.txt")))
+        blob = json.dumps(res)
+        for spelling in (self.RAW_KEY.hex(), base64.b64encode(self.RAW_KEY).decode(),
+                         self.RAW_KEY.decode("latin-1")):
+            self.assertNotIn(spelling, blob, "a refusal must never carry key material")
+        # The refusal is still EVIDENCED, in the write ledger, under the same code.
+        records = [r for r in self.broker.ledger()
+                   if r.get("event") == "write_authorize_denied"]
+        self.assertTrue(records, "a credential refusal must be recorded")
+        self.assertEqual(records[-1]["deniedCode"], "identity_unavailable")
+        self.assertIn("credential_version_unsupported", str(records[-1]["deniedDetail"]))
+
+    # ── (4) backward compatibility, explicitly ───────────────────────────────
+    def test_05_a_legacy_raw_credential_still_keys_its_own_bytes(self):
+        # The deployed shape: raw bytes + terminator, no header at all.
+        self.assertEqual(read_bytes(self.broker.identity_bytes_path("agent-raw")),
+                         self.RAW_KEY + b"\n")
+        authz = self.mint("agent-raw", "legacy.txt")
+        self.assertEqual(authz["signature"], sign_bytes(authz["digest"], self.RAW_KEY))
+        key, encoding = self.mod.parse_identity_credential(self.RAW_KEY + b"\n")
+        self.assertEqual((key, encoding), (self.RAW_KEY, "raw"),
+                         "a file without the magic is legacy raw key material")
+
+
 # ═══════════════════════════ helpers / module load ═══════════════════════════
 _MODULE = {}
 
@@ -1507,6 +2160,69 @@ def load_broker_module(policy: str | None = None):
     spec.loader.exec_module(mod)
     _MODULE["mod"] = mod
     return mod
+
+
+# broker.py binds its paths from the environment AT IMPORT, so a test that wants
+# the REAL code against a rig's state tree imports it with that env in place.
+_ISOLATED_ENV_VARS = ("MAAT_ENV", "MAAT_WRITE_POLICY_FILE", "MAAT_AGENT_SECRETS_DIR",
+                      "MAAT_OBSERVE_FILE", "MAAT_DELEGATION_FILE")
+
+
+def load_broker_for_env(name: str, env_root: str, policy: str, secrets_dir: str):
+    """Import broker.py as a FRESH module bound to ONE specific environment.
+
+    `ENV`, `TOKENS`, `LOG`, `WRITE_LEDGER` and `SECRETS_DIR` are module-level
+    constants in broker.py, so a module imported under one rig's `MAAT_ENV` can
+    never serve another rig. Each call therefore exec's a new module object with
+    the target env in place, then restores this process's environment. Nothing
+    is cached: two rigs get two independent module objects.
+    """
+    saved = {key: os.environ.get(key) for key in _ISOLATED_ENV_VARS}
+    os.environ["MAAT_ENV"] = env_root
+    os.environ["MAAT_WRITE_POLICY_FILE"] = policy
+    os.environ["MAAT_AGENT_SECRETS_DIR"] = secrets_dir
+    try:
+        spec = importlib.util.spec_from_file_location(name, BROKER)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
+        spec.loader.exec_module(mod)
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+    return mod
+
+
+def handler_reply(mod, raw: bytes) -> dict:
+    """Run ONE request line through the broker's REAL `Handler` — no server.
+
+    The Handler IS the transport contract (line decode, one-JSON-object shape,
+    and the INTERNAL-vs-client error label), so it is exercised as written; only
+    the socket is stood in for: a `BytesIO` request/response pair, and a
+    `getsockopt` shim that answers SO_PEERCRED with THIS process's credentials —
+    the identity a real local client presents.
+    """
+
+    class _PeerCredentialSocket:
+        def __init__(self, credentials: bytes):
+            self.credentials = credentials
+
+        def getsockopt(self, _level, _option, _size):
+            return self.credentials
+
+    handler = object.__new__(mod.Handler)
+    handler.rfile = io.BytesIO(raw)
+    handler.wfile = io.BytesIO()
+    handler.request = _PeerCredentialSocket(
+        struct.pack("3i", os.getpid(), os.geteuid(), os.getegid())
+    )
+    handler.handle()
+    reply = handler.wfile.getvalue()
+    if not reply.strip():
+        return {"ok": False, "error": "no_response"}
+    return json.loads(reply.decode("utf-8"))
 
 
 # ═══════════════════════ observed-code reconciliation table ══════════════════

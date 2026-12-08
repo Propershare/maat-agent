@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { type BrokerRequest, type BrokerResult, SideEffectBroker } from "../governance/broker.js";
 import { FileExecutionIntentJournal } from "../governance/execution-intent-journal.js";
+import { hasSecretMaterial } from "../governance/identity-credential.js";
 import {
 	type EvidenceReceipt,
 	GitMaatEvidenceLog,
@@ -79,7 +80,7 @@ export class GovernedResearchGateway {
 		if (!options.intentJournalPath?.trim())
 			throw new Error("explicit execution intent journal path is required for governed side effects");
 		if (!options.guard) throw new Error("explicit guard adapter is required");
-		if (!options.security?.identitySecret?.trim()) throw new Error("explicit signing secret is required");
+		if (!hasSecretMaterial(options.security?.identitySecret)) throw new Error("explicit signing secret is required");
 		if (!options.security?.replayStore) throw new Error("explicit replay store is required");
 		if (!(options.security.maxTtlMs > 0)) throw new Error("explicit authorization TTL is required");
 		this.actorId = options.actorId;

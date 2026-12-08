@@ -5,6 +5,7 @@ import {
 	type ReconciliationFinding,
 } from "./action-reservation-journal.js";
 import type { ExecutionOutcomeJournal, ReconcilerAttestationVerifier } from "./execution-outcome-journal.js";
+import { hasSecretMaterial, type SecretMaterial, secretMaterialEquals } from "./identity-credential.js";
 import { canonicalJson } from "./journal-lock.js";
 
 /**
@@ -71,13 +72,27 @@ export function reconciliationCanonicalPayload(payload: ReconciliationHmacPayloa
 	});
 }
 
+/**
+ * Composition gate (AT-07). Fail closed; never repair.
+ *
+ * `secret` and `identitySecret` are `SecretMaterial` (BYTES after a read from
+ * disk). Length is measured per kind — UTF-16 code units for a `string` (exactly
+ * what this check measured before the unification) and BYTES for a `Buffer` —
+ * so accepting buffers tightens the floor, it never relaxes it.
+ *
+ * The AT-07 comparison is BYTE-WISE on purpose. `===` on two `Buffer`s asks
+ * "same object?", not "same key", so an identity secret read twice (broker plane
+ * + agent plane) would sail through this guard while holding the reconciler's
+ * forbidden key. `secretMaterialEquals` compares content, so a Buffer and a
+ * string holding the same bytes are correctly seen as the same secret.
+ */
 function assertUsableSecret(
-	secret: string,
-	identitySecret: string | undefined,
+	secret: SecretMaterial,
+	identitySecret: SecretMaterial | undefined,
 	allowlist: readonly string[],
 	reconcilerId: string,
 ): void {
-	if (secret.length === 0) {
+	if (!hasSecretMaterial(secret)) {
 		throw new ReconciliationCompositionError(
 			"missing_secret",
 			"reconciliationSecret is required (D5: reconciler holds it; executors never do)",
@@ -89,7 +104,7 @@ function assertUsableSecret(
 			`reconciliationSecret must be >= ${RECONCILIATION_SECRET_MIN_CHARS} chars`,
 		);
 	}
-	if (identitySecret !== undefined && secret === identitySecret) {
+	if (identitySecret !== undefined && secretMaterialEquals(secret, identitySecret)) {
 		throw new ReconciliationCompositionError(
 			"secret_equals_identity_secret",
 			"reconciler must hold NO identitySecret (D5); reconciliationSecret may not double as one",
@@ -116,7 +131,7 @@ function constantTimeEqualHex(aHex: string, bHex: string): boolean {
 }
 
 /** HMAC over the canonical payload (caller MUST have passed composition checks first). */
-export function reconciliationHmac(secret: string, payload: ReconciliationHmacPayload): string {
+export function reconciliationHmac(secret: SecretMaterial, payload: ReconciliationHmacPayload): string {
 	return createHmac("sha256", secret).update(reconciliationCanonicalPayload(payload), "utf8").digest("hex");
 }
 
@@ -159,9 +174,9 @@ export interface ReconcilerOptions {
 	/** Explicit membership allowlist (§8.5). Must match the EOJ's reconcilerAllowlist option. */
 	allowlist: readonly string[];
 	/** Lives ONLY here (D5). Never passes through the broker or an executor. */
-	reconciliationSecret: string;
+	reconciliationSecret: SecretMaterial;
 	/** Optional: composition guard that the reconciler holds no identitySecret (AT-07). */
-	forbiddenIdentitySecret?: string;
+	forbiddenIdentitySecret?: SecretMaterial;
 	now?: () => Date;
 }
 
@@ -196,7 +211,7 @@ export class Reconciler {
 	private readonly outcomeJournal: ExecutionOutcomeJournal;
 	private readonly reconcilerId: string;
 	private readonly allowlist: ReadonlySet<string>;
-	private readonly secret: string;
+	private readonly secret: SecretMaterial;
 	private readonly now: () => Date;
 
 	constructor(options: ReconcilerOptions) {

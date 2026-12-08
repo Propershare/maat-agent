@@ -1,0 +1,268 @@
+{
+  "schema": "maat-identity-key-vectors/1",
+  "rule": "key = identity-file BYTES with AT MOST one trailing 0x0a removed, and one 0x0d removed before it if present; nothing else is touched",
+  "planes": {
+    "broker": "native-runtime/containment/bin/broker.py :: identity_key_material",
+    "agent": "packages/coding-agent/src/maat/write-authorization.ts :: identityKeyMaterial"
+  },
+  "vectors": [
+    {
+      "name": "raw_binary_32_with_lf",
+      "key_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+      "file_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f0a",
+      "note": "32 arbitrary bytes (invalid UTF-8) + one trailing newline; the WHOLE file stripped as text used to raise (broker) or substitute U+FFFD (node)"
+    },
+    {
+      "name": "raw_binary_32_no_terminator",
+      "key_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+      "file_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+      "note": "same raw key with NO terminator: unchanged byte for byte"
+    },
+    {
+      "name": "mojibake_fffd_x8_with_lf",
+      "key_hex": "efbfbdefbfbdefbfbdefbfbdefbfbdefbfbdefbfbdefbfbd",
+      "file_hex": "efbfbdefbfbdefbfbdefbfbdefbfbdefbfbdefbfbdefbfbd0a",
+      "note": "text-shaped secret (8 U+FFFD replacement characters, valid UTF-8)"
+    },
+    {
+      "name": "plain_ascii_with_lf",
+      "key_hex": "6964656e746974792d736563726574",
+      "file_hex": "6964656e746974792d7365637265740a",
+      "note": "ordinary text secret"
+    },
+    {
+      "name": "plain_ascii_crlf",
+      "key_hex": "6964656e746974792d736563726574",
+      "file_hex": "6964656e746974792d7365637265740d0a",
+      "note": "CRLF terminator: the \\n and the \\r before it are both removed"
+    },
+    {
+      "name": "plain_ascii_no_terminator",
+      "key_hex": "6964656e746974792d736563726574",
+      "file_hex": "6964656e746974792d736563726574",
+      "note": "no terminator to remove"
+    },
+    {
+      "name": "trailing_spaces_preserved",
+      "key_hex": "6964656e746974792d7365637265742020",
+      "file_hex": "6964656e746974792d73656372657420200a",
+      "note": "trailing 0x20 bytes are KEY MATERIAL; .strip() used to delete them"
+    },
+    {
+      "name": "leading_space_preserved",
+      "key_hex": "206964656e746974792d736563726574",
+      "file_hex": "206964656e746974792d7365637265740a",
+      "note": "leading 0x20 preserved (both planes only touch the trailing terminator)"
+    },
+    {
+      "name": "double_newline_strips_exactly_one",
+      "key_hex": "6964656e746974792d7365637265740a",
+      "file_hex": "6964656e746974792d7365637265740a0a",
+      "note": "only ONE trailing newline is a terminator; the second remains part of the key"
+    },
+    {
+      "name": "cr_only_preserved",
+      "key_hex": "6964656e746974792d7365637265740d",
+      "file_hex": "6964656e746974792d7365637265740d",
+      "note": "a lone CR with no LF is NOT a terminator"
+    },
+    {
+      "name": "double_cr_before_lf",
+      "key_hex": "6964656e746974792d7365637265740d",
+      "file_hex": "6964656e746974792d7365637265740d0d0a",
+      "note": "exactly one CR before the LF is removed"
+    },
+    {
+      "name": "empty_after_terminator",
+      "key_hex": "",
+      "file_hex": "0a",
+      "note": "an empty key: both planes refuse it (verification_key_unavailable / identity_unavailable); the RULE still yields zero bytes"
+    }
+  ],
+  "credential_format": {
+    "schema": "maat-identity-credential/1",
+    "rule": "key = parseIdentityCredential(file_bytes).key :: `MAAT-KEY/1 <hex|base64>\\n<payload>[\\n]` where payload decodes to the key bytes; anything not beginning with the ASCII magic `MAAT-KEY/` is LEGACY RAW and keys the file bytes minus at most one trailing newline",
+    "planes": {
+      "broker": "native-runtime/containment/bin/broker.py :: parse_identity_credential",
+      "agent": "packages/coding-agent/src/governance/identity-credential.ts :: parseIdentityCredential"
+    },
+    "codes": [
+      "credential_read_failed",
+      "credential_empty",
+      "credential_version_unsupported",
+      "credential_header_invalid",
+      "credential_encoding_unknown",
+      "credential_payload_invalid",
+      "credential_payload_empty"
+    ],
+    "vectors": [
+      {
+        "name": "credential_raw_binary_with_lf",
+        "encoding": "raw",
+        "file_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f0a",
+        "key_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+        "note": "legacy raw 32-byte key + terminator: the format on disk today"
+      },
+      {
+        "name": "credential_raw_binary_no_terminator",
+        "encoding": "raw",
+        "file_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+        "key_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+        "note": "legacy raw key with no terminator"
+      },
+      {
+        "name": "credential_hex_with_lf",
+        "encoding": "hex",
+        "file_hex": "4d4141542d4b45592f31206865780a383038313832383338343835383638373838383938613862386338643865386639303931393239333934393539363937393839393961396239633964396539660a",
+        "key_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+        "note": "SAME key as credential_raw_binary_with_lf, declared as hex"
+      },
+      {
+        "name": "credential_hex_no_final_lf",
+        "encoding": "hex",
+        "file_hex": "4d4141542d4b45592f31206865780a38303831383238333834383538363837383838393861386238633864386538663930393139323933393439353936393739383939396139623963396439653966",
+        "key_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+        "note": "the payload terminator is optional (at most one is removed)"
+      },
+      {
+        "name": "credential_hex_crlf_payload",
+        "encoding": "hex",
+        "file_hex": "4d4141542d4b45592f31206865780a383038313832383338343835383638373838383938613862386338643865386639303931393239333934393539363937393839393961396239633964396539660d0a",
+        "key_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+        "note": "CRLF payload terminator: the LF and the CR before it both go"
+      },
+      {
+        "name": "credential_base64_with_lf",
+        "encoding": "base64",
+        "file_hex": "4d4141542d4b45592f31206261736536340a6749474367345346686f65496959714c6a49324f6a3543526b704f556c5a61586d4a6d616d3579646e70383d0a",
+        "key_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+        "note": "SAME key again, declared as canonical base64"
+      },
+      {
+        "name": "credential_base64_no_final_lf",
+        "encoding": "base64",
+        "file_hex": "4d4141542d4b45592f31206261736536340a6749474367345346686f65496959714c6a49324f6a3543526b704f556c5a61586d4a6d616d3579646e70383d",
+        "key_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+        "note": "base64 payload with no terminator"
+      },
+      {
+        "name": "credential_hex_ascii_key",
+        "encoding": "hex",
+        "file_hex": "4d4141542d4b45592f31206865780a3639363436353665373436393734373932643733363536333732363537340a",
+        "key_hex": "6964656e746974792d736563726574",
+        "note": "a text secret transported in the versioned form still keys its text bytes"
+      },
+      {
+        "name": "credential_base64_mojibake",
+        "encoding": "base64",
+        "file_hex": "4d4141542d4b45592f31206261736536340a37372b3937372b3937372b3937372b3937372b3937372b3937372b3937372b390a",
+        "key_hex": "efbfbdefbfbdefbfbdefbfbdefbfbdefbfbdefbfbdefbfbd",
+        "note": "the mojibake credential (8 x U+FFFD on disk = EF BF BD x8) carried verbatim in the versioned form"
+      }
+    ],
+    "negative_vectors": [
+      {
+        "name": "neg_magic_no_header_terminator",
+        "code": "credential_header_invalid",
+        "file_hex": "4d4141542d4b45592f31",
+        "note": "magic present but no header line terminator"
+      },
+      {
+        "name": "neg_raw_key_beginning_with_magic",
+        "code": "credential_header_invalid",
+        "file_hex": "4d4141542d4b45592f808182838485868788898a8b8c8d8e8f9091929394959697",
+        "note": "a RAW key that happens to start with the magic has no header LF: refused, never silently keyed"
+      },
+      {
+        "name": "neg_header_two_spaces",
+        "code": "credential_header_invalid",
+        "file_hex": "4d4141542d4b45592f3120206865780a3030",
+        "note": "exactly one space is required"
+      },
+      {
+        "name": "neg_header_trailing_space",
+        "code": "credential_header_invalid",
+        "file_hex": "4d4141542d4b45592f3120686578200a3030",
+        "note": "a trailing space makes a third field"
+      },
+      {
+        "name": "neg_header_non_ascii",
+        "code": "credential_header_invalid",
+        "file_hex": "4d4141542d4b45592fff206865780a3030",
+        "note": "the header line must be ASCII"
+      },
+      {
+        "name": "neg_version_2",
+        "code": "credential_version_unsupported",
+        "file_hex": "4d4141542d4b45592f32206865780a3030",
+        "note": "this build reads version 1 only"
+      },
+      {
+        "name": "neg_encoding_unknown",
+        "code": "credential_encoding_unknown",
+        "file_hex": "4d4141542d4b45592f31206261736531360a3030",
+        "note": "hex and base64 only"
+      },
+      {
+        "name": "neg_encoding_uppercase",
+        "code": "credential_encoding_unknown",
+        "file_hex": "4d4141542d4b45592f31204845580a3030",
+        "note": "the encoding token is case-sensitive"
+      },
+      {
+        "name": "neg_payload_empty_declared",
+        "code": "credential_payload_empty",
+        "file_hex": "4d4141542d4b45592f31206865780a",
+        "note": "declares hex, carries nothing"
+      },
+      {
+        "name": "neg_payload_empty_after_terminator",
+        "code": "credential_payload_empty",
+        "file_hex": "4d4141542d4b45592f31206865780a0a",
+        "note": "the one removable terminator leaves zero bytes"
+      },
+      {
+        "name": "neg_payload_non_ascii",
+        "code": "credential_payload_invalid",
+        "file_hex": "4d4141542d4b45592f31206865780a8081",
+        "note": "the payload alphabet is ASCII"
+      },
+      {
+        "name": "neg_hex_odd_digits",
+        "code": "credential_payload_invalid",
+        "file_hex": "4d4141542d4b45592f31206865780a616263",
+        "note": "hex needs an even number of digits"
+      },
+      {
+        "name": "neg_hex_non_hex",
+        "code": "credential_payload_invalid",
+        "file_hex": "4d4141542d4b45592f31206865780a7a7a",
+        "note": "not hex at all"
+      },
+      {
+        "name": "neg_base64_non_canonical",
+        "code": "credential_payload_invalid",
+        "file_hex": "4d4141542d4b45592f31206261736536340a4141414141",
+        "note": "length is not a multiple of 4: a lenient decoder would invent bytes"
+      },
+      {
+        "name": "neg_base64_garbage",
+        "code": "credential_payload_invalid",
+        "file_hex": "4d4141542d4b45592f31206261736536340a21212121",
+        "note": "not RFC 4648 text"
+      },
+      {
+        "name": "neg_empty_file",
+        "code": "credential_empty",
+        "file_hex": "",
+        "note": "zero bytes: no key material at all (legacy path)"
+      },
+      {
+        "name": "neg_lone_newline",
+        "code": "credential_empty",
+        "file_hex": "0a",
+        "note": "only a terminator: the key would be empty"
+      }
+    ]
+  }
+}

@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { hasSecretMaterial, type SecretMaterial } from "../governance/identity-credential.js";
 
 /**
  * Governed delegation dispatch.
@@ -268,8 +269,15 @@ export function createLocalInboxTransport(): (
 export interface DelegationDispatcherOptions {
 	caller: DelegationCaller;
 	recipients: readonly DelegationRecipient[];
-	/** Trusted caller identity secret; used only to sign the envelope. */
-	identitySecret: string;
+	/**
+	 * Trusted caller identity secret; used only to sign the envelope.
+	 *
+	 * KEY MATERIAL: a Buffer read byte-exactly from the credential file (see
+	 * `readIdentityKeyFile` in ../governance/identity-credential.js). A `string`
+	 * is accepted only for callers that already hold text and is UTF-8 encoded
+	 * once, by Node, inside `createHmac`.
+	 */
+	identitySecret: SecretMaterial;
 	clock?: () => number;
 	/** Delegation lifetime; defaults to 10 minutes. */
 	ttlMs?: number;
@@ -305,8 +313,16 @@ export function delegationDigest(core: Omit<DelegationEnvelope, "digest" | "sign
 	return sha256(canonical(coreOf(core)));
 }
 
-/** HMAC signature of a delegation digest. */
-export function signDelegationDigest(digest: string, secret: string): string {
+/**
+ * HMAC signature of a delegation digest.
+ *
+ * `secret` is BYTES on the governed-write plane: the caller's `{caller}.identity`
+ * file is RAW KEY MATERIAL and the broker keys the same HMAC with those exact
+ * bytes (broker.py `identity_key_material`). A `string` is accepted because the
+ * delegation envelope plane already holds text; it is encoded ONCE, by Node, so
+ * text and bytes never round-trip through each other here.
+ */
+export function signDelegationDigest(digest: string, secret: SecretMaterial): string {
 	return createHmac("sha256", secret).update(digest).digest("hex");
 }
 
@@ -314,7 +330,7 @@ export function signDelegationDigest(digest: string, secret: string): string {
  * Verify a signed delegation envelope. Fail-closed: any missing/tampered field
  * yields false. Used by the recipient side and by tests.
  */
-export function verifyDelegationEnvelope(envelope: DelegationEnvelope, secret: string): boolean {
+export function verifyDelegationEnvelope(envelope: DelegationEnvelope, secret: SecretMaterial): boolean {
 	if (envelope?.schema !== DELEGATION_SCHEMA) return false;
 	const { digest, signature, ...core } = envelope;
 	if (typeof digest !== "string" || typeof signature !== "string") return false;
@@ -361,7 +377,7 @@ function readProposal(input: unknown): DelegationProposal {
 export class GovernedDelegationDispatcher {
 	private readonly caller: DelegationCaller;
 	private readonly recipients = new Map<string, DelegationRecipient>();
-	private readonly identitySecret: string;
+	private readonly identitySecret: SecretMaterial;
 	private readonly clock: () => number;
 	private readonly ttlMs: number;
 	private readonly maxFieldChars: number;
@@ -375,7 +391,7 @@ export class GovernedDelegationDispatcher {
 
 	constructor(options: DelegationDispatcherOptions) {
 		if (!options?.caller?.actorId?.trim()) throw new Error("delegation caller actorId is required");
-		if (!options.identitySecret?.trim()) throw new Error("delegation identity secret is required");
+		if (!hasSecretMaterial(options.identitySecret)) throw new Error("delegation identity secret is required");
 		this.caller = {
 			...options.caller,
 			delegableCapabilities: options.caller.delegableCapabilities ?? options.caller.capabilities,

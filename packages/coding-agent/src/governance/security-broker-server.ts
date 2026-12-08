@@ -2,6 +2,7 @@ import { chmod, mkdir, unlink } from "node:fs/promises";
 import { createServer, type Server } from "node:net";
 import { dirname } from "node:path";
 import { type BrokerRequest, type BrokerResult, SideEffectBroker } from "./broker.js";
+import type { SecretMaterial } from "./identity-credential.js";
 
 export interface BrokerOperation {
 	run(params: unknown): Promise<unknown> | unknown;
@@ -9,7 +10,7 @@ export interface BrokerOperation {
 
 export interface SecurityBrokerServerOptions {
 	socketPath: string;
-	identitySecret: string;
+	identitySecret: SecretMaterial;
 	maxTtlMs: number;
 	replayStore: ConstructorParameters<typeof SideEffectBroker>[0]["replayStore"];
 	releaseStore: ConstructorParameters<typeof SideEffectBroker>[0]["releaseStore"];

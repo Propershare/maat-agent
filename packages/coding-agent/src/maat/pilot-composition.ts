@@ -44,6 +44,7 @@ import {
 import { type BrokerRequest, type BrokerResult, SideEffectBroker } from "../governance/broker.js";
 import { FileExecutionIntentJournal } from "../governance/execution-intent-journal.js";
 import { type EojRecord, ExecutionOutcomeJournal } from "../governance/execution-outcome-journal.js";
+import { hasSecretMaterial, type SecretMaterial } from "../governance/identity-credential.js";
 import {
 	GitMaatEvidenceLog,
 	GovernedToolRuntime,
@@ -53,6 +54,7 @@ import {
 	PolicyGuard,
 	type ToolHandler,
 } from "../governance/index.js";
+import { OutcomeRecovery } from "../governance/outcome-recovery.js";
 import { Reconciler } from "../governance/reconciliation.js";
 import { InMemoryReplayStore, type SecurityConfig } from "../governance/security.js";
 import {
@@ -189,7 +191,11 @@ export interface PilotExecutionStatus {
 
 export interface PilotCompositionOptions {
 	actorId: string;
-	identitySecret: string;
+	/**
+	 * Trusted signing credential. KEY MATERIAL: a Buffer read byte-exactly from
+	 * the credential file (`readIdentityKeyFile`), never a decoded/trimmed text.
+	 */
+	identitySecret: SecretMaterial;
 	/** Trusted state root (ext4, maat-gov owned). Default /var/lib/maat. */
 	stateRoot?: string;
 	/** Workspace the contained executor may touch. */
@@ -239,7 +245,7 @@ export interface PilotCompositionOptions {
 		/** Explicit membership allowlist (must contain reconcilerId). */
 		allowlist: readonly string[];
 		/** D5/D10: held only by the reconciler; may never equal identitySecret. */
-		secret: string;
+		secret: SecretMaterial;
 	};
 	/**
 	 * Governed delegation registry (trusted composition root). Supplying it
@@ -433,7 +439,8 @@ export interface PilotReconciliationAuthority {
 export interface PilotComposition {
 	service: GovernedActionService;
 	actorId: string;
-	identitySecret: string;
+	/** The signing credential: BYTES for every identity secret. */
+	identitySecret: SecretMaterial;
 	evidence: GitMaatEvidenceLog;
 	/** Accepted Stage 2C journals/layer (exposed for verification/evidence only). */
 	journals: {
@@ -460,9 +467,19 @@ export interface PilotComposition {
 	 * supplied. Authority-only: it is never installed into a session.
 	 */
 	reconciliation?: PilotReconciliationAuthority;
+	/**
+	 * Stage 2C recovery observer (§7 / AT-16): observes fenced/unresolved
+	 * generations and writes ONLY its lawful observations (`abandon_observed`,
+	 * `attempt_uncertain{release_unacked_timeout}`). It never resolves, retries
+	 * or re-authorizes — reconciliation (above) is the only closer.
+	 *
+	 * Authority-only: it is NOT part of `installInto`, so no model turn can run a
+	 * sweep. Present unconditionally because the journals it needs always exist.
+	 */
+	recovery: OutcomeRecovery;
 	installInto(session: {
 		installGovernanceComposition: (
-			cfg: { service: GovernedActionService; actorId: string; secret: string },
+			cfg: { service: GovernedActionService; actorId: string; secret: SecretMaterial },
 			opts?: { authoritative?: boolean },
 		) => void;
 	}): void;
@@ -836,7 +853,7 @@ function looksLikeContainmentDenial(text: string | undefined): boolean {
 
 export function createPilotComposition(options: PilotCompositionOptions): PilotComposition {
 	if (!options.actorId?.trim()) throw new Error("pilot actorId is required");
-	if (!options.identitySecret?.trim()) throw new Error("identity secret is required (trusted domain only)");
+	if (!hasSecretMaterial(options.identitySecret)) throw new Error("identity secret is required (trusted domain only)");
 	if (!options.workspace?.trim()) throw new Error("authorized workspace is required");
 
 	const stateRoot = options.stateRoot ?? "/var/lib/maat";
@@ -1015,6 +1032,14 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 			},
 		};
 	}
+	// Stage 2C recovery observer (§7). Instantiated HERE because the composition is
+	// the only place both journals exist; it observes only and its writes are the
+	// I-5 observation pair — never a resolve, never a retry (I-8/I-11). Authority-only.
+	const recovery = new OutcomeRecovery({
+		reservation,
+		outcomeJournal,
+		observerId: `outcome-recovery:${options.actorId}`,
+	});
 	const layer = new Stage2CGovernedExecutionLayer({
 		reservationJournal: reservation,
 		outcomeJournal,
@@ -1835,6 +1860,7 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 		// Authority-only: present ONLY when a trusted reconciler was supplied, and
 		// never reachable through installInto() (see PilotReconciliationAuthority).
 		...(reconciliation ? { reconciliation } : {}),
+		recovery,
 		statusFor(actionId: string) {
 			return statuses.get(actionId);
 		},

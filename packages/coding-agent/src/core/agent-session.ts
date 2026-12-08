@@ -34,6 +34,7 @@ import {
 	resetApiProviders,
 	supportsFastMode,
 } from "@earendil-works/pi-ai";
+import { hasSecretMaterial, type SecretMaterial } from "../governance/identity-credential.js";
 import { createBrokerAgentTool } from "../maat/broker-tool.js";
 import type { GovernedActionService } from "../maat/governed-actions.js";
 import { theme } from "../modes/interactive/theme/theme.js";
@@ -396,7 +397,8 @@ export interface AgentSessionConfig {
 	governanceComposition?: {
 		service: import("../maat/governed-actions.js").GovernedActionService;
 		actorId: string;
-		secret: string;
+		/** The signing credential: BYTES for every identity secret (see governance/identity-credential). */
+		secret: SecretMaterial;
 		authoritative?: boolean;
 		delegation?: boolean;
 		/** True only when the trusted composition serves `tool.observe` (read-only). */
@@ -1210,7 +1212,8 @@ export class AgentSession {
 	private _governanceService?: {
 		service: GovernedActionService;
 		actorId: string;
-		secret: string;
+		/** The signing credential: BYTES for every identity secret (see governance/identity-credential). */
+		secret: SecretMaterial;
 		delegation?: boolean;
 		observe?: boolean;
 		memory?: boolean;
@@ -1229,7 +1232,8 @@ export class AgentSession {
 		cfg: {
 			service: GovernedActionService;
 			actorId: string;
-			secret: string;
+			/** The signing credential: BYTES for every identity secret (see governance/identity-credential). */
+			secret: SecretMaterial;
 			delegation?: boolean;
 			observe?: boolean;
 			memory?: boolean;
@@ -1243,7 +1247,7 @@ export class AgentSession {
 		if (!cfg?.service || typeof cfg.service.execute !== "function") {
 			throw new Error("governance composition root requires a GovernedActionService");
 		}
-		if (!cfg.actorId?.trim() || !cfg.secret?.trim()) {
+		if (!cfg.actorId?.trim() || !hasSecretMaterial(cfg.secret)) {
 			throw new Error("governance composition root requires actorId and secret");
 		}
 		this._governanceService = {

@@ -191,6 +191,48 @@ function sha256Hex(content: Buffer): string {
 	return createHash("sha256").update(content).digest("hex");
 }
 
+/**
+ * Index of the first UTF-16 code unit that has NO UTF-8 encoding, or -1 for
+ * text. A lone surrogate (U+D800–U+DFFF with no partner) is the only such case
+ * in a JS string: it cannot be encoded, so `Buffer.from(value, "utf8")` SILENTLY
+ * writes U+FFFD in its place.
+ */
+function firstUnencodableIndex(value: string): number {
+	for (let index = 0; index < value.length; index += 1) {
+		const code = value.charCodeAt(index);
+		if (code >= 0xd800 && code <= 0xdbff) {
+			const next = value.charCodeAt(index + 1);
+			// A well-formed pair IS encodable (4 bytes); skip both units.
+			if (next >= 0xdc00 && next <= 0xdfff) {
+				index += 1;
+				continue;
+			}
+			return index;
+		}
+		if (code >= 0xdc00 && code <= 0xdfff) return index;
+	}
+	return -1;
+}
+
+/**
+ * Refuse text that is not UTF-8 encodable BEFORE any broker call and before any
+ * conversion. Without this, a lone surrogate in the path or the content is
+ * silently replaced by U+FFFD, so the authorization (and the file) would cover
+ * bytes nobody authored. The broker refuses the same shape as
+ * `payload_not_utf8`; this plane names it per field, which is the only
+ * information a caller can act on.
+ */
+function assertUtf8Text(value: string, code: "path_not_utf8" | "content_not_utf8", field: "path" | "content"): void {
+	const index = firstUnencodableIndex(value);
+	if (index >= 0) {
+		throw new GovernedWriteFileError(
+			"authorize",
+			code,
+			`${field} character offset ${index} is not UTF-8 (lone surrogate)`,
+		);
+	}
+}
+
 interface SettleSettlement {
 	authorizationId?: unknown;
 	attemptId?: unknown;
@@ -306,6 +348,12 @@ export async function executeGovernedWriteFile(
 	options: ExecuteGovernedWriteFileOptions,
 ): Promise<WriteFileToolDetails> {
 	assertWriteFileParams(params);
+	// The wire is ASCII (`JSON.stringify`, which escapes a lone surrogate) but
+	// the AUTHORIZED bytes are UTF-8: a lone surrogate has no UTF-8 form, so it is
+	// refused HERE — before the content is converted to a Buffer and before any
+	// broker call — as `path_not_utf8` / `content_not_utf8` with the offset.
+	assertUtf8Text(params.path, "path_not_utf8", "path");
+	assertUtf8Text(params.content, "content_not_utf8", "content");
 	const content = Buffer.from(params.content, "utf8");
 	const sha256 = sha256Hex(content);
 	const bytes = content.length;
