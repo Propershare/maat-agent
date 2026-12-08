@@ -27,6 +27,15 @@ export {
 	type IpythonToolOptions,
 } from "./ipython.js";
 export {
+	assertMemoryParams,
+	createMemoryToolDefinition,
+	isMemoryTool,
+	MEMORY_KINDS,
+	MEMORY_RECALL_KINDS,
+	MEMORY_TOOL_NAME,
+	type MemoryToolInput,
+} from "./memory.js";
+export {
 	assertObserveParams,
 	createObserveToolDefinition,
 	isObserveTool,
@@ -58,12 +67,13 @@ import { createDelegateToolDefinition } from "../../maat/delegate-tool.js";
 import type { ToolDefinition } from "../extensions/types.js";
 import { type BashToolOptions, createBashToolDefinition } from "./bash.js";
 import { createIpythonToolDefinition, type IpythonToolOptions } from "./ipython.js";
+import { createMemoryToolDefinition } from "./memory.js";
 import { createObserveToolDefinition } from "./observe.js";
 import { createReadToolDefinition, type ReadToolOptions } from "./read.js";
 
 export type Tool = AgentTool<any>;
 export type ToolDef = ToolDefinition<any, any>;
-export type ToolName = "ipython" | "bash" | "read" | "delegate" | "observe";
+export type ToolName = "ipython" | "bash" | "read" | "delegate" | "observe" | "memory";
 
 export interface ToolsOptions {
 	ipython?: IpythonToolOptions;
@@ -87,6 +97,14 @@ export interface ToolsOptions {
 	 * acquire authority outside `tool.delegate`.
 	 */
 	delegate?: boolean;
+	/**
+	 * Include the governed memory tool (`op=write|recall`). Only set this for
+	 * sessions whose tool execution is routed through the mandatory broker: the
+	 * definition carries no memory credential and no direct handler (it fails
+	 * closed), so memory exists ONLY as the broker action `memory.write` /
+	 * `memory.recall` under the broker's own identity.
+	 */
+	memory?: boolean;
 }
 
 export function createAllToolDefinitions(cwd: string, options?: ToolsOptions): Record<string, ToolDef> {
@@ -102,6 +120,9 @@ export function createAllToolDefinitions(cwd: string, options?: ToolsOptions): R
 	}
 	if (options?.delegate === true) {
 		definitions.delegate = createDelegateToolDefinition();
+	}
+	if (options?.memory === true) {
+		definitions.memory = createMemoryToolDefinition();
 	}
 	return definitions;
 }

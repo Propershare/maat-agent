@@ -31,6 +31,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
 import { isAbsolute as isAbsolutePath, join as joinPath, resolve as resolvePath } from "node:path";
 import { promisify } from "node:util";
+import { assertMemoryParams } from "../core/tools/memory.js";
 import { assertObserveParams } from "../core/tools/observe.js";
 import {
 	ActionReservationJournal,
@@ -183,6 +184,29 @@ export interface PilotCompositionOptions {
 		python?: string;
 		timeoutMs?: number;
 	};
+	/**
+	 * Governed memory transport (`tool.memory` -> broker actions
+	 * `memory.write` / `memory.recall`). Supplying it registers the `memory`
+	 * operation and the `tool.memory` policy allow rule; absent, a memory call
+	 * fails closed as "operation not allowlisted".
+	 *
+	 * The model never holds a memory credential and never names an identity: the
+	 * operation validates the CLOSED schema (fail closed) and hands
+	 * {op: "write"|"recall", ...} to the trusted broker over its AF_UNIX socket.
+	 * The broker reads ITS OWN memory credential (systemd LoadCredential) and
+	 * writes under the identity that credential names, so a caller of another
+	 * agent's broker can never produce that agent's records.
+	 */
+	memory?: {
+		/** Trusted broker socket for THIS caller. */
+		socketPath: string;
+		/** File holding this caller's BROKER token (not the memory token). */
+		tokenFile: string;
+		/** Root-owned broker client helper. */
+		clientPath?: string;
+		python?: string;
+		timeoutMs?: number;
+	};
 }
 
 /** One authority-side reconciliation request (never reachable from model text). */
@@ -233,6 +257,8 @@ export interface PilotComposition {
 	delegationEnabled: boolean;
 	/** True only when a governed observation transport was resolved/supplied. */
 	observeEnabled: boolean;
+	/** True only when a governed memory transport was resolved/supplied. */
+	memoryEnabled: boolean;
 	/** Last authoritative status asserted for an execution (undefined before any run). */
 	lastStatus?: PilotExecutionStatus;
 	statusFor(actionId: string): PilotExecutionStatus | undefined;
@@ -265,7 +291,7 @@ const pilotPolicyRules: MaatPolicyRule[] = [
  * only when the corresponding operation is actually wired, so an unwired call
  * can never be allowed by a stale rule.
  */
-function buildPilotPolicy(withDelegation: boolean, withObserve: boolean): MaatPolicyDocument {
+function buildPilotPolicy(withDelegation: boolean, withObserve: boolean, withMemory: boolean): MaatPolicyDocument {
 	const conditional: MaatPolicyRule[] = [];
 	if (withDelegation) {
 		conditional.push({
@@ -283,6 +309,15 @@ function buildPilotPolicy(withDelegation: boolean, withObserve: boolean): MaatPo
 			// biome-ignore lint/suspicious/noThenProperty: `then` is the policy verdict field, not a thenable
 			then: "allow",
 			reason: "authorized read-only governed observation",
+		});
+	}
+	if (withMemory) {
+		conditional.push({
+			id: "allow-memory",
+			when: { action: "tool.memory" },
+			// biome-ignore lint/suspicious/noThenProperty: `then` is the policy verdict field, not a thenable
+			then: "allow",
+			reason: "authorized governed memory consolidation under the broker's own identity",
 		});
 	}
 	return {
@@ -312,6 +347,23 @@ function resolveObserveTransport(): PilotCompositionOptions["observe"] {
 		...(process.env.MAAT_BROKER_CLIENT?.trim() ? { clientPath: process.env.MAAT_BROKER_CLIENT.trim() } : {}),
 		...(process.env.MAAT_BROKER_PYTHON?.trim() ? { python: process.env.MAAT_BROKER_PYTHON.trim() } : {}),
 	};
+}
+
+/**
+ * Default memory transport — BROKER ONLY, and OPT-IN through the trusted unit
+ * environment (`MAAT_MEMORY_GOVERNED=1`, set for the orchestrator agent only).
+ *
+ * There is no in-process memory implementation: the record is written by the
+ * trusted broker with the broker's own credential. The switch is deliberately
+ * NOT model-reachable and NOT implied by the presence of a broker socket: an
+ * agent whose broker holds no memory credential must not advertise a tool that
+ * could only ever be denied.
+ */
+function resolveMemoryTransport(): PilotCompositionOptions["memory"] {
+	if (process.env.MAAT_MEMORY_GOVERNED?.trim() !== "1") return undefined;
+	const base = resolveObserveTransport();
+	if (!base) return undefined;
+	return base;
 }
 
 function assertWithinWorkspace(workspace: string, target: string): string {
@@ -390,7 +442,12 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 	mkdirSync(`${stateRoot}/evidence`, { recursive: true });
 
 	const observeTransport = options.observe ?? resolveObserveTransport();
-	const pilotPolicy = buildPilotPolicy(Boolean(options.delegation), Boolean(observeTransport));
+	const memoryTransport = options.memory ?? resolveMemoryTransport();
+	const pilotPolicy = buildPilotPolicy(
+		Boolean(options.delegation),
+		Boolean(observeTransport),
+		Boolean(memoryTransport),
+	);
 
 	const evidence = new GitMaatEvidenceLog(`${stateRoot}/evidence/pilot-evidence.jsonl`);
 	const intentJournalPath = `${stateRoot}/journals/pilot-intent.jsonl`;
@@ -693,6 +750,88 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 		});
 	}
 
+	// Governed memory (`tool.memory`): registered ONLY when a trusted broker
+	// transport is available AND the operator opted this agent in
+	// (MAAT_MEMORY_GOVERNED=1). The operation writes nothing itself — it
+	// validates the CLOSED schema and asks the trusted broker to perform
+	// `memory.write` / `memory.recall` with the broker's OWN memory credential.
+	// The model supplies no identity, no id and no origin, and a memory write is
+	// never an effect (the broker's record is `certifiesEffect: false`).
+	if (memoryTransport) {
+		const client = memoryTransport.clientPath ?? "/usr/local/lib/maat/bin/broker-client.py";
+		const python = memoryTransport.python ?? "python3";
+		const timeout = memoryTransport.timeoutMs ?? 30_000;
+		operations.set("memory", {
+			async run(params: unknown): Promise<unknown> {
+				// Refuse anything outside the closed schema here as well as in the
+				// broker: an id, actor, origin or signature cannot be expressed.
+				assertMemoryParams(params);
+				const request: Record<string, unknown> = { op: params.op };
+				if (params.op === "write") {
+					request.kind = params.kind;
+					request.content = params.content;
+					if (params.entities !== undefined) request.entities = [...params.entities];
+					if (params.keywords !== undefined) request.keywords = [...params.keywords];
+				} else {
+					if (params.kind !== undefined) request.kind = params.kind;
+					if (params.query !== undefined) request.query = params.query;
+					if (params.limit !== undefined) request.limit = params.limit;
+				}
+				const action = params.op === "write" ? "memory.write" : "memory.recall";
+				let stdout: string;
+				try {
+					const out = (await execFileAsync(
+						python,
+						[
+							client,
+							"--sock",
+							memoryTransport.socketPath,
+							"--token-file",
+							memoryTransport.tokenFile,
+							"--action",
+							action,
+							"--payload",
+							JSON.stringify(request),
+						],
+						{ encoding: "utf8", timeout, maxBuffer: 4 * 1024 * 1024 },
+					)) as unknown as { stdout: string };
+					stdout = out.stdout;
+				} catch (error) {
+					// The broker/client did not complete: an infrastructure failure, never
+					// a completed write and never an effect.
+					throw new Error(
+						`memory_failed: broker transport error: ${error instanceof Error ? error.message : String(error)}`,
+					);
+				}
+				let response: {
+					ok?: boolean;
+					error?: string;
+					detail?: string;
+					result?: { memory?: Record<string, unknown> };
+				};
+				try {
+					response = JSON.parse(stdout.trim().split("\n").pop() ?? "{}");
+				} catch {
+					throw new Error("memory_failed: broker returned unparseable output");
+				}
+				if (response.ok !== true) {
+					// A refusal is a DENIAL (nothing was written / nothing was read).
+					throw new Error(
+						`memory_denied: ${response.error ?? "unknown"}${response.detail ? ` (${response.detail})` : ""}`,
+					);
+				}
+				const memory = response.result?.memory;
+				const expected = params.op === "write" ? "memory_write" : "memory_recall";
+				// The broker must return a real record that certifies NO effect. A memory
+				// write is never an effect, so `certifiesEffect` must be exactly false.
+				if (!memory || memory.kind !== expected || memory.certifiesEffect !== false) {
+					throw new Error(`memory_denied: broker returned no ${expected} record (certifiesEffect must be false)`);
+				}
+				return { memory };
+			},
+		});
+	}
+
 	// Every registered operation (bash/read and, when enabled, delegate) must be
 	// present in the tool handler map — otherwise GovernedToolRuntime treats the
 	// call as "operation not allowlisted".
@@ -944,6 +1083,7 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 		stateRoot,
 		delegationEnabled: Boolean(options.delegation),
 		observeEnabled: Boolean(observeTransport),
+		memoryEnabled: Boolean(memoryTransport),
 		// Authority-only: present ONLY when a trusted reconciler was supplied, and
 		// never reachable through installInto() (see PilotReconciliationAuthority).
 		...(reconciliation ? { reconciliation } : {}),

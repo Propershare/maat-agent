@@ -401,6 +401,8 @@ export interface AgentSessionConfig {
 		delegation?: boolean;
 		/** True only when the trusted composition serves `tool.observe` (read-only). */
 		observe?: boolean;
+		/** True only when the trusted composition serves governed `tool.memory`. */
+		memory?: boolean;
 	};
 	/** When true, the session fails closed (zero tools) if governance is not installed (trusted config, not env). */
 	authoritativeGovernance?: boolean;
@@ -1207,6 +1209,7 @@ export class AgentSession {
 		secret: string;
 		delegation?: boolean;
 		observe?: boolean;
+		memory?: boolean;
 	};
 	/** When true, the session fails closed if the governance composition root is absent. */
 	public authoritativeGovernance = false;
@@ -1222,6 +1225,7 @@ export class AgentSession {
 			secret: string;
 			delegation?: boolean;
 			observe?: boolean;
+			memory?: boolean;
 		},
 		opts?: { authoritative?: boolean },
 	): void {
@@ -1238,6 +1242,7 @@ export class AgentSession {
 			secret: cfg.secret,
 			delegation: cfg.delegation === true,
 			observe: cfg.observe === true,
+			memory: cfg.memory === true,
 		};
 		if (opts?.authoritative) this.authoritativeGovernance = true;
 		this._governanceLocked = true;
@@ -1299,6 +1304,7 @@ export class AgentSession {
 				secret: config.governanceComposition.secret,
 				delegation: config.governanceComposition.delegation === true,
 				observe: config.governanceComposition.observe === true,
+				memory: config.governanceComposition.memory === true,
 			};
 			if (config.governanceComposition.authoritative) this.authoritativeGovernance = true;
 			this._governanceLocked = true;
@@ -9009,6 +9015,10 @@ export class AgentSession {
 						// The observation tool speaks the observation vocabulary:
 						// completed observation => `observed`, broker refusal => denial.
 						observation: name === "observe",
+						// The memory tool speaks the memory vocabulary: a completed
+						// write => `recorded`, a completed recall => `recalled`. Neither
+						// is ever `verified`: no memory call certifies an effect.
+						memory: name === "memory",
 					}),
 				);
 			}
@@ -9104,6 +9114,12 @@ export class AgentSession {
 				// authority (root-owned observe config), so a session without the
 				// transport never sees the tool at all.
 				...(this._governanceService?.observe === true ? { observe: true } : {}),
+				// The `memory` definition exists ONLY in a governed session whose
+				// trusted composition resolved the broker memory transport
+				// (MAAT_MEMORY_GOVERNED opt-in). It carries no memory credential and
+				// no direct handler: the broker wraps it below and performs
+				// `memory.write` / `memory.recall` under ITS OWN credential.
+				...(this._governanceService?.memory === true ? { memory: true } : {}),
 			});
 		}
 

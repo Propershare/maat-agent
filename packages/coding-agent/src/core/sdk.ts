@@ -360,6 +360,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				authoritative?: boolean;
 				delegation?: boolean;
 				observe?: boolean;
+				memory?: boolean;
 		  }
 		| undefined;
 	let governanceInitError: string | undefined;
@@ -404,6 +405,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				// composition registered the broker observation transport (it
 				// resolves the root-owned observe config, not model input).
 				observe: pilot.observeEnabled,
+				// Governed memory exists ONLY when the trusted composition
+				// registered the broker memory transport for this agent.
+				memory: pilot.memoryEnabled,
 			};
 			// Pilot exposes only the implemented governed execution + observation tools
 			// (bash, read). IPython stays in source but is not advertised to the
@@ -416,10 +420,16 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				"read",
 				...(pilot.delegationEnabled ? ["delegate"] : []),
 				...(pilot.observeEnabled ? ["observe"] : []),
+				...(pilot.memoryEnabled ? ["memory"] : []),
 			];
 			if (pilot.observeEnabled) {
 				const allowed = new Set(allowedToolNames ?? initialActiveToolNames);
 				allowed.add("observe");
+				allowedToolNames = [...allowed];
+			}
+			if (pilot.memoryEnabled) {
+				const allowed = new Set(allowedToolNames ?? initialActiveToolNames);
+				allowed.add("memory");
 				allowedToolNames = [...allowed];
 			}
 			if (pilot.delegationEnabled) {

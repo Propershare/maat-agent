@@ -56,8 +56,29 @@ OPTION-B GOVERNED OBSERVATION (action `observe.exec`):
   provenance). An observation is an OBSERVATION: the response is tagged
   `kind: "observation"` / `certifiesEffect: false` and can never assert an
   effect. Source text is framed as untrusted data before it is returned.
+
+OPTION-C GOVERNED MEMORY (actions `memory.write` / `memory.recall`):
+  The model may CONSOLIDATE what it concluded, but it never holds a memory
+  credential and never names an identity. The caller supplies
+  {kind: task|decision|learning, content, entities?, keywords?} (write) or
+  {kind?, query?, limit?} (recall). This process
+    - validates the closed schema (an id, actor, agent, signature, origin or
+      any extra key is a schema violation and is refused),
+    - reads THIS broker's own memory token from its systemd LoadCredential
+      (never from the payload, never returned, never logged),
+    - binds the credential to the broker's OWN cell identity with /v1/whoami
+      BEFORE spending it (a broker holding another agent's token refuses
+      `memory_identity_mismatch`; a broker without a token refuses
+      `memory_credential_unavailable`),
+    - POSTs one record to the mediator's single write mint (`/v1/store/<kind>`),
+    - appends an fsync'd ledger record (kind: "memory_write", certifiesEffect:
+      false, actor, actionId, content sha256 of the EXACT bytes sent, returned
+      memory id, provenance).
+  Recall is identity-scoped by the same token: the mediator returns only the
+  broker identity's own rows, and any row naming another agent is dropped here.
+  A memory write is NEVER an effect: it cannot produce `effect_verified`.
 """
-import errno, fcntl, hashlib, hmac, json, os, pwd, grp, re, socket, socketserver, stat, sys, tempfile, time, uuid
+import errno, fcntl, hashlib, hmac, json, os, pwd, grp, re, socket, socketserver, stat, sys, tempfile, time, urllib.error, urllib.request, uuid
 
 ENV = os.environ["MAAT_ENV"]
 SOCK = os.path.join(ENV, "run", "broker.sock")
@@ -93,6 +114,39 @@ OBSERVE_KEYS = {"op", "path", "pattern", "range", "maxBytes", "actionId", "corre
 OBSERVE_DEFAULT_MAX_OUTPUT = 16 * 1024
 OBSERVE_DEFAULT_MAX_FILE = 8 * 1024 * 1024
 OBSERVE_MAX_MATCHES = 500
+
+# --- governed memory (Option C) -----------------------------------------------
+# Memory is the Ma'at Memory mediator (:8023 write mint, :8026 identity-scoped
+# bridge). The model NEVER holds the memory token: THIS trusted process reads it
+# from its own systemd credential and presents it server-side. The token's own
+# identity is the write identity, so a caller of agent A's broker can only ever
+# produce records stamped for A — impersonating B is not expressible.
+MEMORY_URL = os.environ.get("MAAT_MEMORY_WRITE_URL", "http://127.0.0.1:8026").rstrip("/")
+MEMORY_TOKEN_FILE = os.environ.get("MAAT_MEMORY_TOKEN_FILE") or (
+    os.path.join(os.environ["CREDENTIALS_DIRECTORY"], "memory-token")
+    if os.environ.get("CREDENTIALS_DIRECTORY") else "")
+MEMORY_LEDGER = os.path.join(ENV, "state", "memory-ledger.jsonl")
+MEMORY_TIMEOUT_S = float(os.environ.get("MAAT_MEMORY_TIMEOUT_S", "20"))
+MEMORY_KINDS = ("task", "decision", "learning")
+MEMORY_RECALL_KINDS = ("all", "task", "decision", "learning")
+MEMORY_WRITE_KEYS = {"op", "kind", "content", "entities", "keywords", "actionId", "correlationId"}
+MEMORY_RECALL_KEYS = {"op", "kind", "query", "limit", "actionId", "correlationId"}
+# The EXACT field sets the mediator accepts per kind. Anything else (an id, an
+# actor, a content_origin, a signature) is a schema violation and is refused here.
+MEMORY_CONTENT_FIELDS = {
+    "task": {"title", "description", "status", "priority"},
+    "decision": {"context", "decision_made", "rationale", "options_considered"},
+    "learning": {"topic", "insight", "source", "confidence"},
+}
+MEMORY_CONTENT_REQUIRED = {
+    "task": {"title"},
+    "decision": {"context", "decision_made", "rationale"},
+    "learning": {"topic", "insight", "source"},
+}
+MEMORY_ID_FIELD = {"task": "task_id", "decision": "decision_id", "learning": "learning_id"}
+MEMORY_MAX_CONTENT_CHARS = 8192
+MEMORY_MAX_TAGS = 20
+
 
 
 def load_tokens():
@@ -1018,6 +1072,309 @@ def _observe_provenance(cfg):
     }
 
 
+# ───────────────────────── memory.write / memory.recall ───────────────────────
+def _memory_credential():
+    """Read THIS broker's memory credential server-side. Never returned."""
+    path = MEMORY_TOKEN_FILE
+    if not path or not os.path.isabs(path) or "/../" in path:
+        raise Denied("memory_credential_unavailable", "no memory credential configured")
+    try:
+        with open(path, "r") as f:
+            tok = f.read().strip()
+    except OSError as e:
+        raise Denied("memory_credential_unavailable", e.__class__.__name__)
+    if not tok:
+        raise Denied("memory_credential_unavailable", "empty credential")
+    return tok
+
+
+def _memory_agent(ent, caller_id):
+    """The identity this broker may write as — the broker's OWN cell, never the payload's."""
+    declared = (ent.get("memoryAgent") or "").strip()
+    if declared:
+        return declared
+    cell = os.path.basename(os.path.normpath(ENV))
+    if not cell:
+        raise Denied("caller_unbound", "broker cell identity is not derivable")
+    if caller_id != cell:
+        raise Denied("caller_unbound", "memory authority is bound to the broker's own cell")
+    return f"maat-{cell}"
+
+
+def _memory_request(path, token, body=None, method="POST"):
+    headers = {"Accept": "application/json", "X-Maat-Memory-Token": token}
+    data = None
+    if body is not None:
+        data = json.dumps(body, sort_keys=True).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(MEMORY_URL + path, data=data, headers=headers, method=method)
+    # No proxy, no redirect: the ONLY peer this broker may talk to is the mediator.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=MEMORY_TIMEOUT_S) as resp:
+            raw = resp.read(1 << 20)
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            detail = e.read(400).decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001
+            pass
+        code = "memory_unauthorized" if e.code in (401, 403) else "memory_rejected"
+        raise Denied(code, f"upstream {e.code}: {detail[:200]}")
+    except Denied:
+        raise
+    except Exception as e:  # noqa: BLE001 — network/parse boundary
+        raise Denied("memory_upstream_unavailable", e.__class__.__name__)
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        raise Denied("memory_upstream_invalid", "response is not JSON")
+    if not isinstance(doc, dict) or doc.get("ok") is not True:
+        raise Denied("memory_upstream_invalid", "response is not an ok document")
+    return doc
+
+
+def _check_memory_args(req, allowed_keys):
+    if not isinstance(req, dict):
+        raise Denied("schema_invalid", "payload must be a JSON object")
+    unknown = set(req) - allowed_keys
+    if unknown:
+        raise Denied("schema_invalid", f"unexpected keys: {sorted(unknown)}")
+    for field in ("actionId", "correlationId"):
+        value = req.get(field)
+        if value is not None and not isinstance(value, str):
+            raise Denied("schema_invalid", f"{field} must be a string or null")
+
+
+def _check_memory_tags(value, field):
+    if value is None:
+        return []
+    if not isinstance(value, list) or len(value) > MEMORY_MAX_TAGS:
+        raise Denied("schema_invalid", f"{field} must be an array of at most {MEMORY_MAX_TAGS} strings")
+    out = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip() or len(item) > 200:
+            raise Denied("schema_invalid", f"{field} entries must be short non-empty strings")
+        out.append(item.strip())
+    return out
+
+
+def _build_memory_payload(kind, content):
+    """Validate the kind-specific content and build the EXACT mediator payload.
+
+    Only declared fields are copied: an id, actor, content_origin, signature or
+    any other identity/trust field cannot reach the mediator, because it cannot
+    be named here and any extra key is refused before this point.
+    """
+    if not isinstance(content, dict):
+        raise Denied("schema_invalid", "content must be an object")
+    allowed = MEMORY_CONTENT_FIELDS[kind]
+    unknown = set(content) - allowed
+    if unknown:
+        raise Denied("schema_invalid", f"content keys not allowed for {kind}: {sorted(unknown)}")
+    missing = MEMORY_CONTENT_REQUIRED[kind] - set(content)
+    if missing:
+        raise Denied("schema_invalid", f"content for {kind} requires {sorted(missing)}")
+    body = {}
+    for field, value in content.items():
+        if field == "options_considered":
+            if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+                raise Denied("schema_invalid", "options_considered must be an array of strings")
+            if len(value) > MEMORY_MAX_TAGS:
+                raise Denied("schema_invalid", "too many options_considered")
+            body[field] = [v[:MEMORY_MAX_CONTENT_CHARS] for v in value]
+        elif field == "confidence":
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0.0 <= float(value) <= 1.0:
+                raise Denied("schema_invalid", "confidence must be a number in [0,1]")
+            body[field] = float(value)
+        elif field in ("status", "priority"):
+            if not isinstance(value, str) or not value.strip() or len(value) > 32:
+                raise Denied("schema_invalid", f"{field} must be a short string")
+            body[field] = value.strip()
+        else:
+            if not isinstance(value, str) or not value.strip():
+                raise Denied("schema_invalid", f"{field} must be a non-empty string")
+            if len(value) > MEMORY_MAX_CONTENT_CHARS:
+                raise Denied("schema_invalid", f"{field} exceeds {MEMORY_MAX_CONTENT_CHARS} chars")
+            body[field] = value
+    return body
+
+
+def _memory_ledger_append(rec):
+    """Append-only, fsync'd memory record. Never claims an external effect."""
+    os.makedirs(os.path.dirname(MEMORY_LEDGER), exist_ok=True)
+    line = json.dumps(rec, sort_keys=True) + "\n"
+    fd = os.open(MEMORY_LEDGER, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.write(fd, line.encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _memory_context():
+    return {
+        "brokerPid": os.getpid(),
+        "socket": SOCK,
+        "brokerUid": os.getuid(),
+        "mediator": MEMORY_URL,
+        "credential": "systemd LoadCredential memory-token (broker-side only)",
+    }
+
+
+def handle_memory_write(ent, caller_id, req):
+    """Persist ONE model-authored record under the broker's OWN memory identity."""
+    _check_memory_args(req, MEMORY_WRITE_KEYS)
+    kind = req.get("kind")
+    if kind not in MEMORY_KINDS:
+        raise Denied("schema_invalid", f"kind must be one of {list(MEMORY_KINDS)}")
+    body = _build_memory_payload(kind, req.get("content"))
+    entities = _check_memory_tags(req.get("entities"), "entities")
+    keywords = _check_memory_tags(req.get("keywords"), "keywords")
+    actor = (ent.get("actor") or "").strip()
+    if not actor:
+        raise Denied("caller_unbound", "token entry declares no actor")
+    agent = _memory_agent(ent, caller_id)
+
+    token = _memory_credential()
+    # Bind the credential to the identity BEFORE spending it: a broker holding the
+    # wrong agent's token must never write as that agent.
+    who = _memory_request("/v1/whoami", token, method="GET")
+    if (who.get("agent_id") or "").strip() != agent:
+        raise Denied("memory_identity_mismatch",
+                     f"credential identity {who.get('agent_id')!r} is not {agent!r}")
+
+    doc = _memory_request(f"/v1/store/{kind}", token, {"payload": body})
+    memory_id = doc.get(MEMORY_ID_FIELD[kind])
+    if not isinstance(memory_id, str) or not memory_id.strip():
+        raise Denied("memory_upstream_invalid", f"mediator returned no {MEMORY_ID_FIELD[kind]}")
+    content_sha = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"),
+                                            ensure_ascii=False).encode("utf-8")).hexdigest()
+    record = {
+        "event": "memory_write",
+        "kind": "memory_write",
+        "certifiesEffect": False,
+        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "memoryId": memory_id,
+        "memoryKind": kind,
+        "contentSha256": content_sha,
+        "bytes": len(json.dumps(body, sort_keys=True)),
+        "caller": caller_id,
+        "actor": actor,
+        "agentId": agent,
+        "actionId": req.get("actionId"),
+        "correlationId": req.get("correlationId"),
+        "entities": entities,
+        "keywords": keywords,
+        "contentOrigin": doc.get("content_origin"),
+        "bridgeReceiptId": doc.get("bridge_receipt_id"),
+        "provenance": _memory_context(),
+    }
+    _memory_ledger_append(record)
+    log({"event": "memory_write", "caller": caller_id, "actor": actor, "agentId": agent,
+         "memoryKind": kind, "memoryId": memory_id, "contentSha256": content_sha})
+    return {"memory": {
+        "kind": "memory_write",
+        "certifiesEffect": False,
+        "memoryId": memory_id,
+        "memoryKind": kind,
+        "agentId": agent,
+        "actor": actor,
+        "caller": caller_id,
+        "actionId": req.get("actionId"),
+        "correlationId": req.get("correlationId"),
+        "contentSha256": content_sha,
+        "contentOrigin": doc.get("content_origin"),
+        "bridgeReceiptId": doc.get("bridge_receipt_id"),
+        "entities": entities,
+        "keywords": keywords,
+        "scope": "token_identity",
+        "provenance": _memory_context(),
+    }}
+
+
+def handle_memory_recall(ent, caller_id, req):
+    """Read back ONLY the broker identity's own records (identity-scoped read)."""
+    _check_memory_args(req, MEMORY_RECALL_KEYS)
+    kind = req.get("kind") or "all"
+    if kind not in MEMORY_RECALL_KINDS:
+        raise Denied("schema_invalid", f"kind must be one of {list(MEMORY_RECALL_KINDS)}")
+    query = req.get("query")
+    if query is not None and (not isinstance(query, str) or len(query) > 400):
+        raise Denied("schema_invalid", "query must be a string up to 400 chars")
+    limit = req.get("limit", 10)
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 50:
+        raise Denied("schema_invalid", "limit must be an integer in [1,50]")
+    agent = _memory_agent(ent, caller_id)
+    token = _memory_credential()
+    who = _memory_request("/v1/whoami", token, method="GET")
+    if (who.get("agent_id") or "").strip() != agent:
+        raise Denied("memory_identity_mismatch",
+                     f"credential identity {who.get('agent_id')!r} is not {agent!r}")
+    body = {"kind": kind, "limit": limit}
+    if query:
+        body["query"] = query
+    doc = _memory_request("/v1/recall", token, body)
+    rows = doc.get("results")
+    if not isinstance(rows, list):
+        raise Denied("memory_upstream_invalid", "recall returned no results array")
+    # Defence in depth: a row naming another agent is dropped, never shown.
+    own = [r for r in rows if not isinstance(r, dict) or not r.get("agent") or r.get("agent") == agent]
+    dropped = len(rows) - len(own)
+    record = {
+        "event": "memory_recall",
+        "kind": "memory_recall",
+        "certifiesEffect": False,
+        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "caller": caller_id,
+        "actor": (ent.get("actor") or "").strip(),
+        "agentId": agent,
+        "recallKind": kind,
+        "query": query,
+        "count": len(own),
+        "droppedForeignRows": dropped,
+        "actionId": req.get("actionId"),
+        "correlationId": req.get("correlationId"),
+        "resultIds": [str(r.get("id")) for r in own if isinstance(r, dict)][:50],
+        "provenance": _memory_context(),
+    }
+    _memory_ledger_append(record)
+    log({"event": "memory_recall", "caller": caller_id, "agentId": agent,
+         "kind": kind, "count": len(own), "droppedForeignRows": dropped})
+    return {"memory": {
+        "kind": "memory_recall",
+        "certifiesEffect": False,
+        "agentId": agent,
+        "caller": caller_id,
+        "actor": record["actor"],
+        "actionId": req.get("actionId"),
+        "correlationId": req.get("correlationId"),
+        "recallKind": kind,
+        "query": query,
+        "count": len(own),
+        "droppedForeignRows": dropped,
+        "scope": "token_identity",
+        "bridgeReceiptId": doc.get("bridge_receipt_id"),
+        "results": own[:limit],
+        "provenance": _memory_context(),
+    }}
+
+
+def _memory_payload(payload):
+    """The broker client sends `--payload` as text; accept a JSON object too."""
+    if isinstance(payload, dict):
+        return payload
+    if isinstance(payload, str):
+        try:
+            req = json.loads(payload)
+        except ValueError:
+            raise Denied("schema_invalid", "payload is not valid JSON")
+        if not isinstance(req, dict):
+            raise Denied("schema_invalid", "payload must be a JSON object")
+        return req
+    raise Denied("schema_invalid", "payload must be a JSON object")
+
+
 # ───────────────────────── dispatcher ────────────────────────────────────────
 def handle(req):
     tokens = load_tokens()
@@ -1052,6 +1409,13 @@ def handle(req):
             # Read-only, in-process, structured observation. Never an effect:
             # returns framed untrusted source data plus the observation record.
             res = handle_observe(ent, caller, payload)
+        elif action == "memory.write":
+            # Model-authored consolidation, written under THIS broker's own
+            # memory identity. Never an effect: the model's result can confirm
+            # the record exists, never certify an external consequence.
+            res = handle_memory_write(ent, caller, _memory_payload(payload))
+        elif action == "memory.recall":
+            res = handle_memory_recall(ent, caller, _memory_payload(payload))
         else:
             return {"ok": False, "error": "no_such_effector"}
     except Denied as d:

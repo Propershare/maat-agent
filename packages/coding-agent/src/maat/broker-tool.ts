@@ -17,8 +17,21 @@ import type { GovernedActionOutcome, GovernedActionService } from "./governed-ac
  * `observed` exists so a completed OBSERVATION is never reported with the
  * effect vocabulary: an observation proves the observation ran and produced
  * output, and nothing about any external effect.
+ *
+ * `recorded` / `recalled` do the same for governed MEMORY: a completed write
+ * proves the runtime persisted one record under the broker's own identity, and
+ * a completed recall proves the caller's own rows were read. Neither is an
+ * effect, so neither is ever `verified`.
  */
-export type GovernanceExecutionStatus = "verified" | "observed" | "unverified" | "denial" | "failure" | "uncertainty";
+export type GovernanceExecutionStatus =
+	| "verified"
+	| "observed"
+	| "recorded"
+	| "recalled"
+	| "unverified"
+	| "denial"
+	| "failure"
+	| "uncertainty";
 
 /** Pilot/Stage 2C vocabulary that may prefix a governed reason (`<status>:<basis>`). */
 const PILOT_REASON_STATUSES = new Set(["effect_verified", "effect_unverified", "denied"]);
@@ -38,6 +51,12 @@ const SCOPE_DENIAL = /^(resource outside authorized workspace|operation not allo
  * observed), never failures of an effect: no effect was ever in scope.
  */
 const OBSERVE_DENIAL = /^observe_denied/;
+
+/**
+ * Broker/composition refusals of a governed MEMORY call. A refusal is a denial:
+ * nothing was recorded and nothing was read (no effect was ever in scope).
+ */
+const MEMORY_DENIAL = /^memory_denied/;
 
 export interface GovernanceExecutionState {
 	status: GovernanceExecutionStatus;
@@ -97,6 +116,7 @@ export function deriveGovernanceExecutionStatus(input: {
 	if (INFRASTRUCTURE_FAILURE.test(reason)) return { status: "failure", basis };
 	if (SCOPE_DENIAL.test(reason)) return { status: "denial", basis };
 	if (OBSERVE_DENIAL.test(reason)) return { status: "denial", basis };
+	if (MEMORY_DENIAL.test(reason)) return { status: "denial", basis };
 	if (input.denied) return { status: "denial", basis };
 	return { status: "failure", basis };
 }
@@ -162,6 +182,12 @@ export interface BrokerAgentToolOptions {
 	 * authoritative state records that the result certifies no effect.
 	 */
 	observation?: boolean;
+	/**
+	 * Governed MEMORY operation (`op=write|recall`). A completed write is
+	 * reported as `recorded`, a completed recall as `recalled` — never
+	 * `verified`: the record is runtime state, not an external effect.
+	 */
+	memory?: boolean;
 }
 
 /** AgentTool that enters the mandatory GovernedActionService broker path. */
@@ -204,6 +230,17 @@ export function createBrokerAgentTool(options: BrokerAgentToolOptions): AgentToo
 				if (result.ok) {
 					state.status = "observed";
 					state.basis = state.basis ?? "observation_completed";
+				}
+				state.modelTextCertified = false;
+			}
+			if (options.memory === true) {
+				// Memory vocabulary: a completed write is `recorded`; a completed
+				// recall is `recalled`. Neither is EVER `verified` — a memory call
+				// records runtime state and certifies no external effect.
+				if (result.ok) {
+					const op = (params as { op?: unknown } | null)?.op;
+					state.status = op === "recall" ? "recalled" : "recorded";
+					state.basis = state.basis ?? (op === "recall" ? "memory_scoped" : "memory_persisted");
 				}
 				state.modelTextCertified = false;
 			}
