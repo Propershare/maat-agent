@@ -388,6 +388,13 @@ export interface PilotCompositionOptions {
 			/** Claim/generation state; defaults to `<stateRoot>/write-authority`. */
 			stateDir?: string;
 		};
+		/**
+		 * Set when a trusted authority WAS derivable but failed its own
+		 * consistency check (e.g. `MAAT_AGENT_UID` disagreeing with the actual
+		 * process uid). It carries the exact refusal code so the operation can
+		 * name the real fault instead of a generic "not configured".
+		 */
+		authorityError?: string;
 	};
 }
 
@@ -626,7 +633,34 @@ function resolveWriteTransport(): PilotCompositionOptions["writeFile"] {
 	// oracle then has no ownership commitment and the write closes uncertain
 	// (fail closed), never "verified".
 	const uid = statOwnerUid(base.tokenFile);
-	return uid === undefined ? base : { ...base, owner: { uid } };
+	const withOwner = uid === undefined ? base : { ...base, owner: { uid } };
+	// The verification authority is derived from TRUSTED process identity that
+	// systemd supplies (Environment=/LoadCredential), never from model text and
+	// never from the broker response we are about to verify. Without it no
+	// authorization can be verified, so the governed write refuses instead of
+	// writing an artifact it cannot check.
+	const callerId = process.env.MAAT_AGENT_ID?.trim();
+	if (!callerId) {
+		return { ...withOwner, authorityError: "authority_not_configured" };
+	}
+	const declaredUid = process.env.MAAT_AGENT_UID?.trim();
+	if (declaredUid !== undefined && declaredUid !== "") {
+		const expected = Number(declaredUid);
+		if (!Number.isInteger(expected) || expected !== process.getuid?.()) {
+			// A run whose declared identity does not match the uid it is actually
+			// executing as is a substitution attempt, not a configuration gap.
+			return { ...withOwner, authorityError: "authority_identity_mismatch" };
+		}
+	}
+	const secretsDir = process.env.MAAT_AGENT_SECRETS_DIR?.trim();
+	return {
+		...withOwner,
+		authority: {
+			callerId,
+			agentId: callerId,
+			...(secretsDir ? { secretFile: `${secretsDir}/${callerId}.identity` } : {}),
+		},
+	};
 }
 
 /** Owner uid of a trusted file (the broker identity that will write the artifact). */
@@ -1347,6 +1381,9 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 		const python = writeTransport.python ?? "python3";
 		const timeout = writeTransport.timeoutMs ?? 60_000;
 		const authority = resolveWriteAuthority(writeTransport, stateRoot);
+		// A derived-but-inconsistent authority names its own fault; a missing one
+		// is simply not configured. Both refuse BEFORE any broker call.
+		const authorityFailure = writeTransport.authorityError ?? (authority ? undefined : "authority_not_configured");
 		// ONE broker call: the raw response line, never `JSON.parse`d here — the
 		// authorization carries a nanosecond `mtimeNs` that a double cannot hold.
 		const callBroker = async (action: string, payload: Record<string, unknown>): Promise<string> => {
@@ -1389,8 +1426,10 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 					// not be verified, so nothing is even requested.
 					throw new GovernedWriteFileError(
 						"authorize",
-						"authority_not_configured",
-						"the write transport declares no caller/agent authority",
+						authorityFailure ?? "authority_not_configured",
+						authorityFailure === "authority_identity_mismatch"
+							? "the declared agent identity does not match the uid this process is running as"
+							: "the write transport declares no caller/agent authority",
 					);
 				}
 				const attemptId = meta?.attemptId;
