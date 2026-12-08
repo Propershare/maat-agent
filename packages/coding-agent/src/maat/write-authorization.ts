@@ -25,7 +25,9 @@
  *   2. WRITE the exact authorized bytes locally: a dirfd-relative chain walk
  *      from `/` with `O_DIRECTORY|O_NOFOLLOW` (Node exposes no `openat`, so the
  *      dirfd is reached through `/proc/self/fd/<fd>/<name>` — still a true
- *      descriptor-relative operation, immune to path re-resolution), a temp file
+ *      descriptor-relative operation, immune to path re-resolution), an
+ *      `lstat` FALLBACK for ancestors the confinement profile refuses to open
+ *      (see below), a temp file
  *      IN THE SAME DIRECTORY, `O_CREAT|O_EXCL|O_NOFOLLOW`, exact byte count,
  *      fsync, re-hash against the authorized digest, destination signature
  *      re-check, placement (atomic no-replace `link` when creating, `rename`
@@ -42,6 +44,34 @@
  * the authorized path by the agent's own uid. It certifies NOTHING about
  * whether the authored content is correct, useful or safe to execute
  * (`certifiesEffect: false`, `contentCorrectnessCertified: false`).
+ *
+ * THE CONFINE-AWARE WALK (why an ancestor may be verified without an fd). A
+ * deployed agent runs under an AppArmor profile that grants ITS workspace
+ * (`/var/lib/maat/agents/<id>/ rw`) and deliberately grants NOTHING for the
+ * directories above it (`/var/`, `/var/lib/`, `/var/lib/maat/`). The kernel
+ * therefore denies `open("/var", O_DIRECTORY|O_RDONLY)` with EACCES even though
+ * the same process may traverse it (search permission) and write inside the
+ * workspace. A walk that insists on an fd for EVERY ancestor can never reach
+ * the workspace it is allowed to use, so the write failed with
+ * `local_write_failed:write_dir_unavailable` on the profile's first ancestor.
+ *
+ * The walk now opens each component `O_DIRECTORY|O_NOFOLLOW` where the profile
+ * permits it, and falls back to `lstat` verification ONLY for an ANCESTOR whose
+ * open was refused with EACCES/EPERM: the component must exist, be a directory
+ * and not be a symbolic link, or the walk fails closed. Every step is recorded
+ * in `walkVerification` (`opened` vs `lstat`, with the owner and permission
+ * bits observed) and travels with the re-observation facts and the tool
+ * details, so the weaker path is auditable rather than invisible.
+ *
+ * lstat-verified ancestors are INHERENTLY ONE SYSCALL WEAKER than an fd: there
+ * is no descriptor to re-check and no descriptor-relative open for the next
+ * component, so the remaining walk re-resolves the path by name. That is
+ * acceptable ONLY because such ancestors are root-owned and cannot be swapped
+ * by the agent's own uid — the confinement profile refusing the open is
+ * exactly the evidence that they are outside the agent's reach. It is NOT
+ * acceptable for the final directory or the destination: those are ALWAYS
+ * opened with `O_DIRECTORY|O_NOFOLLOW` / `O_NOFOLLOW` and verified by `fstat`
+ * on the descriptor.
  */
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
@@ -135,6 +165,7 @@ export type WriteAuthorizationCode =
 	| "verification_key_unavailable"
 	| "write_state_unavailable"
 	| "write_dir_unavailable"
+	| "write_path_ancestor_invalid"
 	| "write_temp_failed"
 	| "write_io_error"
 	| "write_digest_mismatch"
@@ -903,46 +934,202 @@ export function verifyWriteAuthorization(
 // ──────────────────────────── dirfd chain walk ───────────────────────────────
 
 /**
+ * How one path component was verified on the way to the destination's
+ * directory.
+ *
+ *   `opened` — this process held an fd on the component itself (opened
+ *              `O_DIRECTORY|O_NOFOLLOW`, then `fstat`-verified), so every later
+ *              step is descriptor-relative and cannot be re-resolved. The
+ *              strongest proof available.
+ *   `lstat`  — the confinement profile REFUSED to open the component
+ *              (EACCES/EPERM) although it permits traversing it; the component
+ *              was verified by `lstat` instead (exists, IS a directory, IS NOT
+ *              a symbolic link) and the walk continued by absolute path.
+ *
+ * A `lstat` step is ONE SYSCALL WEAKER than an `opened` one — there is no fd to
+ * re-check — and is acceptable only because such ancestors are root-owned and
+ * outside the agent's reach. The final directory and the destination are NEVER
+ * verified this way.
+ */
+export type WalkVerificationMode = "opened" | "lstat";
+
+/** One component of the walk to the destination's directory. */
+export interface WalkVerificationStep {
+	/** Absolute path of the component exactly as walked. */
+	component: string;
+	/** How this component was verified. */
+	mode: WalkVerificationMode;
+	/** Owning uid observed (via fd when `opened`, via lstat when `lstat`). */
+	uid: number;
+	/** Owning gid observed. */
+	gid: number;
+	/** Permission bits as octal text ("755"), separate from `mode`. */
+	perm: string;
+}
+
+/**
+ * The audit record of the walk: which components were held as descriptors and
+ * which were only `lstat`-verified, in order, from `/` to the destination's
+ * directory. Carried with the write facts and the independent re-observation,
+ * never inferred afterwards.
+ */
+export interface DirectoryChainVerification {
+	/** The canonical path whose DIRECTORY was reached. */
+	path: string;
+	/** One step per component, `/` first, the destination's directory last. */
+	components: WalkVerificationStep[];
+	/** True when at least one ancestor was verified without an fd. */
+	usedLstatFallback: boolean;
+}
+
+/**
  * Node exposes no `openat`, so a descriptor-relative operation is spelled
  * `/proc/self/fd/<fd>/<name>`: the parent is already an fd, so no path
- * component can be re-resolved or substituted. The walk itself starts at `/`
- * and opens every component with `O_DIRECTORY|O_NOFOLLOW`, so a symlinked
- * ancestor is refused with ELOOP before anything is created.
+ * component can be re-resolved or substituted. The walk starts at `/` and opens
+ * each component with `O_DIRECTORY|O_NOFOLLOW`, so a symlinked ancestor is
+ * refused with ELOOP before anything is created.
+ *
+ * WHERE THE PROFILE REFUSES THE OPEN (EACCES/EPERM) the component is verified by
+ * `lstat` instead — an ancestor only, never the destination's own directory —
+ * and the walk continues by absolute path. Every step's verification mode is
+ * recorded (see `WalkVerificationStep`).
  */
 interface OpenDirectory {
 	fd: number;
 	name: string;
 	procPath: (child: string) => string;
+	verification: DirectoryChainVerification;
+}
+
+/** Permission bits as octal text, the way the broker records a mode. */
+function permText(mode: number): string {
+	return (mode & 0o777).toString(8).padStart(3, "0");
 }
 
 function openCanonicalDirectory(canonicalPath: string): OpenDirectory {
 	const { parts, name } = pathComponents(canonicalPath);
-	let fd: number;
+	const components: WalkVerificationStep[] = [];
+	let fd: number | null;
 	try {
 		fd = openSync("/", constants.O_RDONLY | constants.O_DIRECTORY | O_CLOEXEC);
 	} catch (error) {
 		throw new WriteAuthorizationError("write_dir_unavailable", `/: ${(error as NodeJS.ErrnoException).code ?? ""}`);
 	}
-	for (const part of parts) {
+	{
+		const stats = fstatSync(fd);
+		components.push({ component: "/", mode: "opened", uid: stats.uid, gid: stats.gid, perm: permText(stats.mode) });
+	}
+	/** Absolute path the walk has verified so far (used once an fd is gone). */
+	let verified = "/";
+	/** Drop the descriptor we hold, if any (a failed open owns nothing). */
+	const dropFd = (): void => {
+		if (fd !== null) closeQuietly(fd);
+		fd = null;
+	};
+	for (let index = 0; index < parts.length; index++) {
+		const part = parts[index] as string;
+		const component = verified === "/" ? `/${part}` : `${verified}/${part}`;
+		// The lstat fallback is for ANCESTORS ONLY. The destination's own
+		// directory must always be held as an fd: it is the object the temp
+		// file, the link/rename and the fsync(dir) are performed against.
+		const isFinalDirectory = index === parts.length - 1;
+		const relative = fd === null ? component : `/proc/self/fd/${fd}/${part}`;
 		let next: number;
 		try {
-			next = openSync(
-				`/proc/self/fd/${fd}/${part}`,
-				constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW | O_CLOEXEC,
-			);
+			next = openSync(relative, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW | O_CLOEXEC);
 		} catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
-			closeSync(fd);
-			throw new WriteAuthorizationError("write_dir_unavailable", `/${parts.join("/")} (${code ?? "error"})`);
+			// A symlink (ELOOP) or a non-directory (ENOTDIR) ancestor is a
+			// substitution, not an access problem: no fallback, distinct code.
+			if (code === "ELOOP" || code === "ENOTDIR") {
+				dropFd();
+				throw new WriteAuthorizationError(
+					"write_path_ancestor_invalid",
+					`${component} is a symbolic link or not a directory (${code})`,
+				);
+			}
+			if ((code === "EACCES" || code === "EPERM") && !isFinalDirectory) {
+				// The confinement profile grants this agent its workspace but not
+				// the ancestors above it. Verify the ancestor WITHOUT an fd and
+				// fail closed on anything but a plain directory.
+				let stats: ReturnType<typeof lstatSync>;
+				try {
+					stats = lstatSync(component);
+				} catch (lstatError) {
+					dropFd();
+					throw new WriteAuthorizationError(
+						"write_dir_unavailable",
+						`${component} (${(lstatError as NodeJS.ErrnoException).code ?? "error"})`,
+					);
+				}
+				if (stats.isSymbolicLink()) {
+					dropFd();
+					throw new WriteAuthorizationError("write_path_ancestor_invalid", `${component} is a symbolic link`);
+				}
+				if (!stats.isDirectory()) {
+					dropFd();
+					throw new WriteAuthorizationError("write_path_ancestor_invalid", `${component} is not a directory`);
+				}
+				dropFd();
+				components.push({
+					component,
+					mode: "lstat",
+					uid: stats.uid,
+					gid: stats.gid,
+					perm: permText(stats.mode),
+				});
+				verified = component;
+				continue;
+			}
+			dropFd();
+			throw new WriteAuthorizationError("write_dir_unavailable", `${component} (${code ?? "error"})`);
 		}
-		closeSync(fd);
+		// The descriptor is the proof: `fstat` it before it becomes the base.
+		let stats: ReturnType<typeof fstatSync>;
+		try {
+			stats = fstatSync(next);
+		} catch (error) {
+			closeQuietly(next);
+			dropFd();
+			throw new WriteAuthorizationError(
+				"write_dir_unavailable",
+				`${component} (fstat: ${(error as NodeJS.ErrnoException).code ?? "error"})`,
+			);
+		}
+		if (fd !== null) closeQuietly(fd);
 		fd = next;
+		components.push({
+			component,
+			mode: "opened",
+			uid: stats.uid,
+			gid: stats.gid,
+			perm: permText(stats.mode),
+		});
+		verified = component;
 	}
+	if (fd === null) {
+		// Unreachable: the loop only nulls `fd` for an ancestor, and the last
+		// component is never an ancestor. Refuse rather than assume.
+		throw new WriteAuthorizationError("write_dir_unavailable", `${verified} (no descriptor)`);
+	}
+	const usedLstatFallback = components.some((step) => step.mode === "lstat");
 	return {
 		fd,
 		name,
 		procPath: (child: string) => `/proc/self/fd/${fd}/${child}`,
+		verification: { path: canonicalPath, components, usedLstatFallback },
 	};
+}
+
+/**
+ * Walk a canonical path and report ONLY how each component was verified
+ * (closing every descriptor). Exposed so the distinction between an
+ * fd-verified ancestor and an lstat-verified one is observable on its own.
+ */
+export function verifyDirectoryChain(canonicalPath: string): DirectoryChainVerification {
+	const dir = openCanonicalDirectory(canonicalPath);
+	closeQuietly(dir.fd);
+	return dir.verification;
 }
 
 function closeQuietly(fd: number | undefined): void {
@@ -1004,6 +1191,13 @@ export interface WriteArtifactFacts {
 	mode: string;
 	nlink: number;
 	created: boolean;
+	/**
+	 * How each path component from `/` to the destination's directory was
+	 * verified on THIS walk (`opened` = fd, `lstat` = the profile refused the
+	 * open and an ancestor was verified without one). Recorded so the weaker
+	 * path is auditable rather than indistinguishable from the strong one.
+	 */
+	walkVerification: DirectoryChainVerification;
 }
 
 function hashFileRelative(dir: OpenDirectory, name: string): { sha256: string; bytes: number } {
@@ -1184,6 +1378,7 @@ export function performAuthorizedWrite(authorization: VerifiedWriteAuthorization
 		mode: facts.mode,
 		nlink: 1,
 		created: facts.destination === null,
+		walkVerification: dir.verification,
 	};
 }
 
@@ -1228,6 +1423,7 @@ export function reobserveWrittenArtifact(authorization: VerifiedWriteAuthorizati
 				mode,
 				nlink: Number(stats.nlink),
 				created: facts.destination === null,
+				walkVerification: dir.verification,
 			};
 			const problems: string[] = [];
 			if ((Number(stats.mode) & S_IFMT_MASK) !== S_IFREG) problems.push("not_regular_file");

@@ -16,7 +16,9 @@
  * for ONE exact (canonical path, content sha256, byte count, overwrite, mode,
  * destination signature) tuple. The AGENT's own confined process then performs
  * the write under ITS OWN uid — dirfd-relative chain walk from `/` with
- * `O_DIRECTORY|O_NOFOLLOW`, a same-directory temp file, exact bytes, fsync,
+ * `O_DIRECTORY|O_NOFOLLOW` (`lstat` verification for an ancestor the agent's
+ * AppArmor profile refuses to OPEN, recorded per component and never used for
+ * the destination's own directory), a same-directory temp file, exact bytes, fsync,
  * re-hash against the authorized digest, destination re-check, atomic
  * link-no-replace (create) or rename of the exact authorized object (replace),
  * `fsync(dir)` — and finally RE-OBSERVES the artifact from disk. The settlement
@@ -40,6 +42,7 @@ import { createHash } from "node:crypto";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { type Static, Type } from "typebox";
 import {
+	type DirectoryChainVerification,
 	parseWriteAuthorizeResponse,
 	performAuthorizedWrite,
 	reobserveWrittenArtifact,
@@ -112,6 +115,13 @@ export interface WriteFileToolDetails {
 	certifiesEffect: false;
 	/** Always false: the runtime never certifies authored content as correct. */
 	contentCorrectnessCertified: false;
+	/**
+	 * How the walk from `/` to the destination's directory verified each
+	 * component: `opened` (an fd was held) or `lstat` (the confinement profile
+	 * refused the open and the ancestor was verified without a descriptor).
+	 * A `lstat` ancestor is one syscall weaker and is only ever root-owned.
+	 */
+	walkVerification: DirectoryChainVerification;
 	/** The broker's single-use burn record (it observed no disk, so it verifies nothing). */
 	settlement?: {
 		state: string;
@@ -413,6 +423,7 @@ export async function executeGovernedWriteFile(
 		gid: observed.gid,
 		nlink: observed.nlink,
 		created: observed.created,
+		walkVerification: observed.walkVerification,
 		overwrite: facts.overwrite,
 		authorizationId: facts.authorizationId,
 		attemptId: facts.attemptId,
