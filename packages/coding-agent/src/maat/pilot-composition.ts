@@ -28,12 +28,13 @@
  */
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, statSync, writeSync } from "node:fs";
 import { isAbsolute as isAbsolutePath, join as joinPath, resolve as resolvePath } from "node:path";
 import { promisify } from "node:util";
 import { assertCollectParams, COLLECT_STATES } from "../core/tools/collect.js";
 import { assertMemoryParams } from "../core/tools/memory.js";
 import { assertObserveParams } from "../core/tools/observe.js";
+import { assertWriteFileParams } from "../core/tools/write-file.js";
 import {
 	ActionReservationJournal,
 	AUTHORIZATION_TERMINAL_CLASS,
@@ -77,8 +78,17 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-/** Operations with an external consequence. These are the only ones Stage 2C governs. */
-const CONSEQUENTIAL_TOOLS = new Set(["bash"]);
+/**
+ * Operations with an external consequence. These are the only ones Stage 2C governs.
+ *
+ * `write_file` is consequential: it creates or replaces a file on disk. It is
+ * governed by the same one execution authority as `bash` — a durable
+ * pre-execution authorization, a Stage 2B release claim, a Stage 2C attempt and
+ * an independent oracle — but its authorization is DERIVED FROM THE CALLER'S
+ * ROOT-OWNED WORKSPACE POLICY (canonical path + content sha256 + byte count +
+ * agent), not from an operator pre-approval of an individual content hash.
+ */
+const CONSEQUENTIAL_TOOLS = new Set(["bash", "write_file"]);
 
 /**
  * Trusted authorization that released ONE consequential attempt.
@@ -94,6 +104,30 @@ export interface PilotAuthorization {
 	intentDigest: string;
 	/** Human-readable intended consequence bound to the digest. */
 	intendedConsequence: string;
+	/**
+	 * Explicit consequence binding for an authorization the COMPOSITION DERIVED
+	 * itself (currently `write_file`): canonical destination + content sha256 +
+	 * byte count + the owning agent whose scoped policy authorizes it. Recorded
+	 * durably BEFORE release, so path+digest+bytes+agent are pinned ahead of the
+	 * effect without any human pre-approval of the content. Absent for
+	 * operator-declared (pre-approved) intents.
+	 */
+	binding?: PilotWriteBinding;
+}
+
+/** Derived (not pre-approved) consequence binding for one governed write. */
+export interface PilotWriteBinding {
+	/** Canonical destination handed to the broker. */
+	path: string;
+	/** sha256 of the exact UTF-8 content requested. */
+	sha256: string;
+	/** UTF-8 byte count of that content. */
+	bytes: number;
+	/** Agent (composition actorId) whose root-owned scoped policy authorizes it. */
+	agent: string;
+	/** Owning principal the artifact must carry, when the trusted side fixes it. */
+	ownerUid?: number;
+	ownerName?: string;
 }
 
 /**
@@ -295,6 +329,46 @@ export interface PilotCompositionOptions {
 		python?: string;
 		timeoutMs?: number;
 	};
+	/**
+	 * Governed file AUTHORSHIP transport (`tool.write_file` -> broker action
+	 * `write_file`). Supplying it registers the `write_file` operation and the
+	 * `tool.write_file` policy allow rule; absent, a write_file call fails closed
+	 * as "operation not allowlisted".
+	 *
+	 * The operation writes NOTHING itself. It validates the CLOSED schema
+	 * (`{path, content, overwrite?}` — no uid, mode, owner, agent, signature or
+	 * command can be expressed), resolves the destination to a CANONICAL path
+	 * strictly inside `workspace`, and hands `{op:"write", path, content,
+	 * overwrite?}` to the trusted broker over its AF_UNIX socket through the
+	 * root-owned client (execFile, no shell).
+	 *
+	 * AUTHORIZATION IS DERIVED, NOT PRE-APPROVED: the operator authorizes a
+	 * PER-AGENT WORKSPACE (root-owned `/etc/maat/write-policy.json`), not an
+	 * individual file's content hash. The composition therefore binds, BEFORE
+	 * release, the canonical destination + content sha256 + byte count + agent
+	 * id into the durable `pre_execution_authorization` line and verifies the
+	 * artifact afterwards with the existing FS oracle. There is no human
+	 * pre-approval of content anywhere in this path, and no model-supplied
+	 * declaration either.
+	 */
+	writeFile?: {
+		/** Trusted broker socket for THIS caller. */
+		socketPath: string;
+		/** File holding this caller's broker token (systemd LoadCredential `brokertoken`). */
+		tokenFile: string;
+		/** Root-owned broker client helper. */
+		clientPath?: string;
+		python?: string;
+		timeoutMs?: number;
+		/**
+		 * Principal that must own the written artifact. Trusted: taken from this
+		 * option or, when absent, from the OWNER OF THE BROKER TOKEN FILE (the
+		 * identity the broker actually runs as). Never from model text. Absent and
+		 * unresolvable => the oracle has no ownership commitment and the write
+		 * closes uncertain (fail closed), never "verified".
+		 */
+		owner?: { uid?: number; name?: string };
+	};
 }
 
 /** One authority-side reconciliation request (never reachable from model text). */
@@ -349,6 +423,8 @@ export interface PilotComposition {
 	memoryEnabled: boolean;
 	/** True only when a governed delegation-result transport was resolved/supplied. */
 	collectEnabled: boolean;
+	/** True only when a governed write_file transport was resolved/supplied. */
+	writeFileEnabled: boolean;
 	/** Last authoritative status asserted for an execution (undefined before any run). */
 	lastStatus?: PilotExecutionStatus;
 	statusFor(actionId: string): PilotExecutionStatus | undefined;
@@ -366,7 +442,14 @@ export interface PilotComposition {
 }
 
 interface Operation {
-	run(params: unknown): Promise<unknown>;
+	/**
+	 * Invoke the operation. `meta` carries the TRUSTED request identity for
+	 * operations that need it (currently only `write_file`, which forwards the
+	 * actionId so the broker's ledger can make one actionId exactly one write).
+	 * It is never derived from model text: the brokerClient supplies it from the
+	 * signed request binding.
+	 */
+	run(params: unknown, meta?: { actionId?: string; correlationId?: string }): Promise<unknown>;
 }
 
 const pilotPolicyRules: MaatPolicyRule[] = [
@@ -386,6 +469,7 @@ function buildPilotPolicy(
 	withObserve: boolean,
 	withMemory: boolean,
 	withCollect: boolean,
+	withWriteFile: boolean,
 ): MaatPolicyDocument {
 	const conditional: MaatPolicyRule[] = [];
 	if (withDelegation) {
@@ -422,6 +506,15 @@ function buildPilotPolicy(
 			// biome-ignore lint/suspicious/noThenProperty: `then` is the policy verdict field, not a thenable
 			then: "allow",
 			reason: "authorized governed collection of a delegation this caller dispatched",
+		});
+	}
+	if (withWriteFile) {
+		conditional.push({
+			id: "allow-write-file",
+			when: { action: "tool.write_file" },
+			// biome-ignore lint/suspicious/noThenProperty: `then` is the policy verdict field, not a thenable
+			then: "allow",
+			reason: "authorized governed file authorship under the caller's scoped workspace policy",
 		});
 	}
 	return {
@@ -489,12 +582,105 @@ function resolveCollectTransport(): PilotCompositionOptions["collect"] {
 	return base;
 }
 
+/**
+ * Default write_file transport — BROKER ONLY, and OPT-IN through the trusted
+ * unit environment (`MAAT_WRITE_GOVERNED=1`).
+ *
+ * There is no in-process write implementation anywhere in this runtime: the
+ * artifact is created by the trusted broker under a root-owned per-agent
+ * workspace policy. The switch is deliberately NOT model-reachable and NOT
+ * implied by the presence of a broker socket: an agent whose broker holds no
+ * `write_file` authority must not advertise a tool that could only ever be
+ * denied. The ownership commitment also comes from the trusted side — an
+ * explicit `owner`, else the owner of the broker token file, which is the uid
+ * the broker actually writes as.
+ */
+function resolveWriteTransport(): PilotCompositionOptions["writeFile"] {
+	if (process.env.MAAT_WRITE_GOVERNED?.trim() !== "1") return undefined;
+	const base = resolveObserveTransport();
+	if (!base) return undefined;
+	// The ownership commitment comes from the TRUSTED side only: the uid that
+	// owns the broker token file is the uid the broker actually writes as. If it
+	// cannot be established, the transport is returned WITHOUT an owner — the
+	// oracle then has no ownership commitment and the write closes uncertain
+	// (fail closed), never "verified".
+	const uid = statOwnerUid(base.tokenFile);
+	return uid === undefined ? base : { ...base, owner: { uid } };
+}
+
+/** Owner uid of a trusted file (the broker identity that will write the artifact). */
+function statOwnerUid(path: string): number | undefined {
+	try {
+		const st = statSync(path);
+		return Number.isInteger(st.uid) ? st.uid : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 function assertWithinWorkspace(workspace: string, target: string): string {
 	const ws = workspace.replace(/\/+$/, "");
 	if (!target.startsWith(`${ws}/`) && target !== ws) {
 		throw new Error(`resource outside authorized workspace: ${target}`);
 	}
 	return target;
+}
+
+/**
+ * Canonical destination for a `write_file` request, or undefined (refuse).
+ *
+ * The composition resolves the SAME canonical path the broker will use, so the
+ * pre-execution authorization names a single concrete destination rather than
+ * two spellings of it. It refuses, before anything is released: an empty path,
+ * control characters, any explicit `..` segment, and any result outside the
+ * authorized workspace (a symlink escape cannot be expressed here because this
+ * is a lexical resolution; the broker additionally resolves with realpath and
+ * walks the chain with O_NOFOLLOW).
+ */
+function canonicalWritePath(workspace: string, raw: unknown): string | undefined {
+	if (typeof raw !== "string" || !raw.trim()) return undefined;
+	if (raw.length > 4096) return undefined;
+	if (/[\u0000\n\r]/.test(raw)) return undefined;
+	if (raw.split("/").some((segment) => segment === "..")) return undefined;
+	const ws = workspace.replace(/\/+$/, "");
+	const candidate = isAbsolutePath(raw) ? resolvePath(raw) : resolvePath(joinPath(ws, raw));
+	if (candidate === ws || !candidate.startsWith(`${ws}/`)) return undefined;
+	return candidate;
+}
+
+/**
+ * DERIVE the authorization for one governed file write.
+ *
+ * This is the trusted composition root, not the model: it turns the model's
+ * `{path, content, overwrite?}` proposal into the exact consequence the ledger
+ * will bind and the oracle will later check — canonical path + content sha256 +
+ * byte count (via the content commitment) + the agent's owning principal. There
+ * is no human pre-approval of content: the operator authorizes the WORKSPACE
+ * (root-owned write policy), and this derivation binds the specific artifact
+ * before release so a later substitution cannot be confirmed by a stale check.
+ *
+ * Returns undefined (=> pre-execution refusal, zero effect) for anything the
+ * closed schema or the workspace scope cannot express.
+ */
+function deriveWriteFileIntent(
+	options: PilotCompositionOptions,
+	transport: NonNullable<PilotCompositionOptions["writeFile"]>,
+	params: unknown,
+): PilotEffectIntent | undefined {
+	if (!params || typeof params !== "object" || Array.isArray(params)) return undefined;
+	const p = params as { path?: unknown; content?: unknown; overwrite?: unknown };
+	if (typeof p.content !== "string") return undefined;
+	if (p.overwrite !== undefined && typeof p.overwrite !== "boolean") return undefined;
+	const canonical = canonicalWritePath(options.workspace, p.path);
+	if (!canonical) return undefined;
+	const owner = transport.owner;
+	return {
+		path: canonical,
+		content: p.content,
+		sha256: sha256Text(p.content),
+		...(owner?.uid !== undefined ? { ownerUid: owner.uid } : {}),
+		...(owner?.name ? { ownerName: owner.name } : {}),
+	};
 }
 
 /** Durable single-line append (fsync) for the status export. Never throws. */
@@ -584,12 +770,25 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 	const observeTransport = options.observe ?? resolveObserveTransport();
 	const memoryTransport = options.memory ?? resolveMemoryTransport();
 	const collectTransport = options.collect ?? resolveCollectTransport();
+	const writeTransport = options.writeFile ?? resolveWriteTransport();
 	const pilotPolicy = buildPilotPolicy(
 		Boolean(options.delegation),
 		Boolean(observeTransport),
 		Boolean(memoryTransport),
 		Boolean(collectTransport),
+		Boolean(writeTransport),
 	);
+	// Consequential-operation authorization. `bash` declarations come from the
+	// trusted operator file; the `write_file` authorization is DERIVED here from
+	// the caller's root-owned workspace policy, so it is built by this trusted
+	// composition root rather than pre-approved per content hash (no human in the
+	// loop) and never supplied by the model.
+	const effectiveEffectIntents: Record<string, (params: unknown) => PilotEffectIntent | undefined> = {
+		...(options.effectIntents ?? {}),
+		...(writeTransport
+			? { write_file: (params: unknown) => deriveWriteFileIntent(options, writeTransport, params) }
+			: {}),
+	};
 
 	const evidence = new GitMaatEvidenceLog(`${stateRoot}/evidence/pilot-evidence.jsonl`);
 	const intentJournalPath = `${stateRoot}/journals/pilot-intent.jsonl`;
@@ -1060,6 +1259,122 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 		});
 	}
 
+	// Governed file authorship (`tool.write_file`): registered ONLY when a
+	// trusted broker write transport is available AND the operator opted this
+	// agent in (MAAT_WRITE_GOVERNED=1, or an explicit writeFile transport).
+	// The operation writes NOTHING itself: it validates the CLOSED schema,
+	// resolves the SAME canonical destination the broker will use under this
+	// caller's authorized workspace, and hands the broker
+	// `{op:"write", path, content, overwrite?}` (plus the trusted actionId for
+	// idempotency) through the root-owned client (execFile, NO shell). Path
+	// authority (root-owned /etc/maat/write-policy.json), the atomic
+	// temp+fsync+rename and the independent re-read all live in the broker. The
+	// record is `kind: "file_write"` with `certifiesEffect: false` and
+	// `contentCorrectnessCertified: false`: the bytes were placed and re-read —
+	// nothing is claimed about whether the content is correct.
+	if (writeTransport) {
+		const client = writeTransport.clientPath ?? "/usr/local/lib/maat/bin/broker-client.py";
+		const python = writeTransport.python ?? "python3";
+		const timeout = writeTransport.timeoutMs ?? 60_000;
+		operations.set("write_file", {
+			async run(params: unknown, meta): Promise<unknown> {
+				// Anything outside the closed schema is refused here as well as in
+				// the broker: no uid, mode, owner, agent, signature or command can
+				// be expressed.
+				assertWriteFileParams(params);
+				// The composition resolves the same canonical path the broker will
+				// use, so the durable pre-execution authorization names ONE concrete
+				// destination rather than two spellings of it.
+				const canonical = canonicalWritePath(options.workspace, params.path);
+				if (!canonical) {
+					throw new Error("write_denied: destination is not a writable path inside the authorized workspace");
+				}
+				const content = params.content;
+				const sha = sha256Text(content);
+				const bytes = Buffer.byteLength(content, "utf8");
+				const request: Record<string, unknown> = { op: "write", path: canonical, content };
+				if (params.overwrite !== undefined) request.overwrite = params.overwrite;
+				// TRUSTED request identity (from the signed binding, never model
+				// input): one actionId is one write, even if the call is replayed.
+				if (meta?.actionId) request.actionId = meta.actionId;
+				if (meta?.correlationId) request.correlationId = meta.correlationId;
+				let stdout: string;
+				try {
+					const out = (await execFileAsync(
+						python,
+						[
+							client,
+							"--sock",
+							writeTransport.socketPath,
+							"--token-file",
+							writeTransport.tokenFile,
+							"--action",
+							"write_file",
+							"--payload",
+							JSON.stringify(request),
+						],
+						{ encoding: "utf8", timeout, maxBuffer: 8 * 1024 * 1024 },
+					)) as unknown as { stdout: string };
+					stdout = out.stdout;
+				} catch (error) {
+					// The broker/client did not complete: an infrastructure failure,
+					// never a completed write and never an effect.
+					throw new Error(
+						`write_failed: broker transport error: ${error instanceof Error ? error.message : String(error)}`,
+					);
+				}
+				let response: {
+					ok?: boolean;
+					error?: string;
+					detail?: string;
+					result?: { write?: Record<string, unknown> };
+				};
+				try {
+					response = JSON.parse(stdout.trim().split("\n").pop() ?? "{}");
+				} catch {
+					throw new Error("write_failed: broker returned unparseable output");
+				}
+				if (response.ok !== true) {
+					// A refusal is a DENIAL: nothing was placed.
+					throw new Error(
+						`write_denied: ${response.error ?? "unknown"}${response.detail ? ` (${response.detail})` : ""}`,
+					);
+				}
+				const write = response.result?.write;
+				// The broker must return a real file_write record that certifies NO
+				// effect and NO content correctness. Anything else is refused.
+				if (
+					!write ||
+					write.kind !== "file_write" ||
+					write.certifiesEffect !== false ||
+					write.contentCorrectnessCertified !== false
+				) {
+					throw new Error(
+						"write_denied: broker returned no file_write record (certifiesEffect and contentCorrectnessCertified must be false)",
+					);
+				}
+				// CROSS-CHECKS against the consequence WE derived pre-release. A
+				// record naming another path, digest or byte count is not this
+				// write, whatever else it claims.
+				if (write.canonicalPath !== canonical) {
+					throw new Error("write_denied: broker canonical path does not match the authorized destination");
+				}
+				if (write.contentSha256 !== sha || write.bytes !== bytes) {
+					throw new Error("write_denied: broker content commitment does not match the authorized content");
+				}
+				const verification = write.verification as { verified?: unknown; sha256?: unknown } | undefined;
+				if (write.status !== "written" || verification?.verified !== true || verification.sha256 !== sha) {
+					// `written_unverified`: the bytes may be on disk but the broker's
+					// own independent re-read did NOT match. Never reported as a write.
+					throw new Error(
+						`write_unverified: broker artifact re-read did not confirm the authorized content (${String(write.status)})`,
+					);
+				}
+				return { write };
+			},
+		});
+	}
+
 	// Every registered operation (bash/read and, when enabled, delegate) must be
 	// present in the tool handler map — otherwise GovernedToolRuntime treats the
 	// call as "operation not allowlisted".
@@ -1184,11 +1499,13 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 			// broker path: policy + durable intent + release claim still apply, but
 			// there is no consequence for Stage 2C to verify.
 			if (!CONSEQUENTIAL_TOOLS.has(request.toolName)) {
-				return await broker.execute(request, () => op.run(request.params));
+				return await broker.execute(request, () =>
+					op.run(request.params, { actionId: request.actionId, correlationId: request.correlationId }),
+				);
 			}
 
 			const resource = request.resource?.trim() ? request.resource : `tool:${request.toolName}`;
-			const intentFor = options.effectIntents?.[request.toolName];
+			const intentFor = effectiveEffectIntents[request.toolName];
 			const effectIntent = intentFor?.(request.params);
 			const ownerDefaults = { ownerUid: options.effectOwner?.uid, ownerName: options.effectOwner?.name };
 
@@ -1233,8 +1550,25 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 
 			const intendedConsequence = describePilotConsequence(effectIntent, ownerDefaults);
 			const authorization: PilotAuthorization = {
-				source: options.effectIntentSource?.trim() || "composition:trusted_effect_intents",
+				source:
+					request.toolName === "write_file"
+						? "composition:derived_write_scope"
+						: options.effectIntentSource?.trim() || "composition:trusted_effect_intents",
 				intentDigest: intentDigestOf(effectIntent),
+				// DERIVED (not pre-approved) binding: path + digest + bytes + agent,
+				// durable before any release claim or handler invocation.
+				...(request.toolName === "write_file"
+					? {
+							binding: {
+								path: effectIntent.path,
+								sha256: effectIntent.sha256 ?? sha256Text(effectIntent.content ?? ""),
+								bytes: Buffer.byteLength(effectIntent.content ?? "", "utf8"),
+								agent: options.actorId,
+								...(effectIntent.ownerUid !== undefined ? { ownerUid: effectIntent.ownerUid } : {}),
+								...(effectIntent.ownerName ? { ownerName: effectIntent.ownerName } : {}),
+							} satisfies PilotWriteBinding,
+						}
+					: {}),
 				intendedConsequence,
 			};
 			// Durable proof that authorization EXISTED BEFORE the effect could run.
@@ -1291,7 +1625,7 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 					request,
 					() => {
 						handlerRan = true;
-						return op.run(request.params);
+						return op.run(request.params, { actionId: request.actionId, correlationId: request.correlationId });
 					},
 					{
 						onReleaseClaimed: async () => {
@@ -1371,6 +1705,7 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 		observeEnabled: Boolean(observeTransport),
 		memoryEnabled: Boolean(memoryTransport),
 		collectEnabled: Boolean(collectTransport),
+		writeFileEnabled: Boolean(writeTransport),
 		// Authority-only: present ONLY when a trusted reconciler was supplied, and
 		// never reachable through installInto() (see PilotReconciliationAuthority).
 		...(reconciliation ? { reconciliation } : {}),

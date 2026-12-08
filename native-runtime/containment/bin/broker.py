@@ -1791,6 +1791,856 @@ def _memory_payload(payload):
     raise Denied("schema_invalid", "payload must be a JSON object")
 
 
+# ───────────────────────── write_file (governed authorship) ───────────────────
+# The model AUTHORS content; the runtime supplies identity, authority, intent
+# binding, execution and evidence. There is NO operator pre-approval of an
+# individual content hash and no operator transcription: the authority is a
+# ROOT-OWNED PER-AGENT SCOPED WORKSPACE POLICY (MAAT_WRITE_POLICY_FILE,
+# schema maat-write-policy/1) that grants, per caller: its own work root(s), a
+# byte ceiling, whether replacing existing content is allowed at all, a
+# per-agent storage quota, the file mode/owner to apply, and the protected
+# prefixes. The intent binding (canonical destination + content sha256 + byte
+# count + agent id) is DERIVED at runtime and written to the fsync'd write
+# ledger BEFORE the effect is released.
+#
+# Filesystem posture (all of it is enforced here, never by the caller):
+#   - the destination must be STRICTLY under one of the caller's own roots and
+#     under none of another caller's roots (cross-agent is structural),
+#   - `..` segments, control characters and non-normalized forms are refused,
+#     and a symlink anywhere in the path is refused,
+#   - the write is performed RELATIVE TO A DIRFD opened with
+#     O_DIRECTORY|O_NOFOLLOW component by component from the root, so a
+#     substituted path component cannot redirect the write,
+#   - the destination's identity is captured before writing and RE-CHECKED
+#     immediately before the atomic rename: an entry that changed, appeared,
+#     vanished, or became a symlink/hardlink between validation and write is a
+#     refusal (fail closed), never a silent overwrite,
+#   - content is written to a temp file in the SAME directory, fsync'd, renamed
+#     over the final name, the directory fsync'd, then the final artifact is
+#     RE-OPENED (O_NOFOLLOW), RE-HASHED and checked for byte count, mode, owner
+#     and link count,
+#   - a file is never truncated in place: the write always lands as a rename of
+#     a complete temp, so a hardlink at the destination can never be written
+#     through and a crash leaves no partial FINAL file (the temp is swept),
+#   - overwrite=false (the default) refuses to replace ANY existing content;
+#     overwrite=true is an explicit declaration that travels to the ledger.
+# A file write is CONSEQUENTIAL. This record certifies only that the bytes were
+# placed, verified and fsync'd (`certifiesEffect: false`); whether the authored
+# software WORKS is a separate question this primitive never answers.
+WRITE_POLICY_FILE = os.environ.get("MAAT_WRITE_POLICY_FILE", "/etc/maat/write-policy.json")
+WRITE_LEDGER = os.path.join(ENV, "state", "write-ledger.jsonl")
+WRITE_SCHEMA = "maat-write-policy/1"
+# The ONLY keys a caller may supply. There is no `uid`, `agent`, `origin`,
+# `signature`, `mode`, `owner`, `root` or `command`: identity, authority and
+# permissions come from the root-owned policy, never from the payload.
+WRITE_KEYS = {"op", "path", "content", "overwrite", "actionId", "correlationId"}
+WRITE_OPS = ("write",)
+WRITE_HARD_MAX_BYTES = 1024 * 1024
+WRITE_DEFAULT_MAX_BYTES = 256 * 1024
+WRITE_DEFAULT_MODE = 0o600
+# Refused REGARDLESS of policy: runtime code, credentials, journals, evidence,
+# governance configuration, identity and the OS trees. A widened caller root
+# therefore cannot reach them.
+WRITE_PROTECTED_BUILTIN = (
+    "/etc",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/boot",
+    "/run",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/opt/maat",
+    "/root",
+    "/var/lib/maat/secrets",
+    "/var/lib/maat/broker",
+    "/var/lib/maat/journals",
+    "/var/lib/maat/evidence",
+    "/var/lib/maat/gov",
+    "/var/lib/maat/govhome",
+    "/var/lib/maat/identity",
+    "/var/lib/maat/memory",
+    "/var/lib/maat/state",
+)
+WRITE_TMP_RE = re.compile(r"^\..*\.maat-write-tmp-\d+-[0-9a-f]{8}$")
+
+
+def _write_test_pause(stage):
+    """TEST-ONLY delay hook, used to drive the concurrent-substitution and
+    interrupted-write regressions deterministically. It can ONLY sleep (it never
+    widens authority, never changes a decision) and every record written while it
+    is active is marked `testHooks: true` so evidence cannot be mistaken for a
+    production run."""
+    if os.environ.get("MAAT_WRITE_TEST_HOOKS") != "1":
+        return False
+    try:
+        ms = float(os.environ.get(f"MAAT_WRITE_TEST_PAUSE_{stage}_MS", "0") or 0)
+    except ValueError:
+        return False
+    if ms > 0:
+        time.sleep(min(ms, 10_000) / 1000.0)
+    return True
+
+
+def _write_test_hooks_active():
+    return os.environ.get("MAAT_WRITE_TEST_HOOKS") == "1"
+
+
+def load_write_policy():
+    """Root-owned, non-group/world-writable per-agent scoped workspace policy."""
+    path = WRITE_POLICY_FILE
+    try:
+        _operator_owned(path)
+    except Denied as d:
+        raise Denied("write_policy_untrusted", d.detail or d.code)
+    except OSError as e:
+        raise Denied("write_policy_unavailable", e.__class__.__name__)
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except OSError as e:
+        raise Denied("write_policy_unavailable", e.__class__.__name__)
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        raise Denied("write_policy_invalid", "policy is not valid JSON")
+    if not isinstance(doc, dict) or doc.get("schema") != WRITE_SCHEMA:
+        raise Denied("write_policy_invalid", f"schema must be {WRITE_SCHEMA}")
+    defaults = doc.get("defaults") or {}
+    if not isinstance(defaults, dict):
+        raise Denied("write_policy_invalid", "defaults is not an object")
+    default_max = _write_max_bytes(defaults.get("maxBytes"), WRITE_DEFAULT_MAX_BYTES, "defaults.maxBytes")
+    default_mode = _write_mode(defaults.get("mode"), WRITE_DEFAULT_MODE, "defaults.mode")
+
+    callers = doc.get("callers")
+    if not isinstance(callers, dict) or not callers:
+        raise Denied("write_policy_invalid", "no callers")
+    normalized = {}
+    for caller, ent in callers.items():
+        if not isinstance(ent, dict):
+            raise Denied("write_policy_invalid", f"caller {caller} is not an object")
+        actor = (ent.get("actor") or "").strip()
+        roots = ent.get("roots")
+        if not actor or not isinstance(roots, list) or not roots:
+            raise Denied("write_policy_invalid", f"caller {caller} needs actor+roots")
+        norm_roots = []
+        for root in roots:
+            if not isinstance(root, str) or not os.path.isabs(root):
+                raise Denied("write_policy_invalid", f"caller {caller} root not absolute")
+            if os.path.normpath(root) != root.rstrip("/"):
+                raise Denied("write_policy_invalid", f"caller {caller} root not normalized")
+            norm_roots.append(root.rstrip("/"))
+        max_bytes = _write_max_bytes(ent.get("maxBytes"), default_max, f"{caller}.maxBytes")
+        quota = ent.get("quotaBytes")
+        if not isinstance(quota, int) or isinstance(quota, bool) or quota < max_bytes:
+            raise Denied("write_policy_invalid", f"{caller}.quotaBytes must be an integer >= maxBytes")
+        if not os.path.isabs(quota if isinstance(quota, str) else "") and quota > 1 << 40:
+            raise Denied("write_policy_invalid", f"{caller}.quotaBytes out of range")
+        overwrite = ent.get("overwrite", False)
+        if not isinstance(overwrite, bool):
+            raise Denied("write_policy_invalid", f"{caller}.overwrite must be a boolean")
+        mode = _write_mode(ent.get("mode"), default_mode, f"{caller}.mode")
+        uid, gid = _write_owner(ent, caller)
+        normalized[caller] = {
+            "actor": actor,
+            "agentId": (ent.get("agentId") or caller).strip(),
+            "roots": norm_roots,
+            "maxBytes": max_bytes,
+            "quotaBytes": quota,
+            "overwrite": overwrite,
+            "mode": mode,
+            "uid": uid,
+            "gid": gid,
+        }
+    protected = doc.get("protectedPrefixes") or []
+    if not isinstance(protected, list) or not all(
+        isinstance(p, str) and os.path.isabs(p) for p in protected
+    ):
+        raise Denied("write_policy_invalid", "protectedPrefixes must be absolute paths")
+    return {
+        "path": path,
+        "sha256": sha256_bytes(raw),
+        "callers": normalized,
+        "protected": [p.rstrip("/") for p in protected],
+    }
+
+
+def _write_max_bytes(value, fallback, where):
+    if value is None:
+        return fallback
+    if not isinstance(value, int) or isinstance(value, bool) or value < 1 or value > WRITE_HARD_MAX_BYTES:
+        raise Denied("write_policy_invalid", f"{where} must be an integer in [1,{WRITE_HARD_MAX_BYTES}]")
+    return value
+
+
+def _write_mode(value, fallback, where):
+    if value is None:
+        return fallback
+    if not isinstance(value, str) or not re.fullmatch(r"0?[0-7]{3}", value):
+        raise Denied("write_policy_invalid", f"{where} must be an octal string like \"0600\"")
+    mode = int(value, 8)
+    # A writable-by-others data file is never acceptable: the whole point of the
+    # capability is that the artifact's permissions are the policy's decision.
+    if mode & 0o022:
+        raise Denied("write_policy_invalid", f"{where} must not be group/world writable")
+    if mode & 0o400 == 0:
+        raise Denied("write_policy_invalid", f"{where} must be owner-readable")
+    return mode
+
+
+def _write_owner(ent, caller):
+    """Resolve the file owner from the policy's trusted pins (uid/gid or user)."""
+    user = (ent.get("user") or "").strip() if isinstance(ent.get("user"), str) else ""
+    uid = ent.get("uid")
+    gid = ent.get("gid")
+    if user:
+        try:
+            pw = pwd.getpwnam(user)
+        except KeyError:
+            raise Denied("write_policy_invalid", f"{caller}.user {user!r} is not an OS identity")
+        if uid is None:
+            uid = pw.pw_uid
+        if gid is None:
+            gid = pw.pw_gid
+    if uid is not None and (not isinstance(uid, int) or isinstance(uid, bool) or uid < 1):
+        raise Denied("write_policy_invalid", f"{caller}.uid must be a positive integer")
+    if gid is not None and (not isinstance(gid, int) or isinstance(gid, bool) or gid < 0):
+        raise Denied("write_policy_invalid", f"{caller}.gid must be a non-negative integer")
+    return uid, gid
+
+
+class WriteLedger:
+    """Append-only, fsync'd record of every authorized write attempt.
+
+    Used for two things that must survive a restart:
+      - audit evidence (what was authorized, what was placed, what was refused),
+      - EXECUTION-ID idempotency: one `actionId` is one write. A replay with the
+        same identity mapping returns the FIRST record instead of writing twice;
+        a replay that reuses the id for different content is refused.
+    """
+
+    def __init__(self, path):
+        self.path = path
+        self.by_action = {}
+        self._fd = None
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue
+                    self._index(rec)
+        except FileNotFoundError:
+            pass
+
+    def _index(self, rec):
+        # ONLY a COMPLETED write claims an actionId. A refusal placed nothing, so
+        # it must not poison the id: a later attempt that satisfies the policy
+        # (e.g. the same actionId retried with overwrite declared) still runs.
+        if (
+            rec.get("event") == "write_file"
+            and rec.get("actionId")
+            and rec.get("status") == "written"
+        ):
+            key = (rec.get("caller"), rec.get("actionId"))
+            self.by_action.setdefault(key, rec)
+
+    def append(self, rec):
+        line = json.dumps(rec, sort_keys=True) + "\n"
+        if self._fd is None:
+            self._fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        os.write(self._fd, line.encode("utf-8"))
+        os.fsync(self._fd)
+        self._index(rec)
+
+    def lookup(self, caller_id, action_id):
+        return self.by_action.get((caller_id, action_id))
+
+
+WL = None
+
+
+def _write_ledger():
+    global WL
+    if WL is None:
+        WL = WriteLedger(WRITE_LEDGER)
+    return WL
+
+
+def authorize_write_path(cfg, caller_id, raw):
+    """Resolve a write destination to an authorized, symlink-free absolute path."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise Denied("schema_invalid", "path must be a non-empty string")
+    if len(raw) > 4096:
+        raise Denied("path_invalid", "path too long")
+    if "\x00" in raw or "\n" in raw or "\r" in raw:
+        raise Denied("path_invalid", "control characters are not accepted")
+    ent = cfg["callers"].get(caller_id)
+    if not ent:
+        raise Denied("writer_unregistered", f"caller {caller_id!r} has no write roots")
+    parts = raw.split("/")
+    if any(seg == ".." for seg in parts):
+        raise Denied("path_not_authorized", "parent traversal is not accepted")
+    if os.path.isabs(raw):
+        candidate = os.path.normpath(raw)
+    else:
+        # A relative path is resolved against THIS caller's primary write root —
+        # never the broker's cwd, never the caller's process cwd.
+        candidate = os.path.normpath(os.path.join(ent["roots"][0], raw))
+    root = _write_root_for(ent, candidate, caller_id)
+    if candidate == root:
+        raise Denied("path_not_authorized", "the destination must be a file below the root")
+    for other_id, other in cfg["callers"].items():
+        if other_id == caller_id:
+            continue
+        for other_root in other["roots"]:
+            if _under(candidate, other_root) or _under(other_root, candidate):
+                raise Denied("path_peer_workspace", f"destination is another agent's workspace ({other_id})")
+    for prefix in WRITE_PROTECTED_BUILTIN:
+        if _under(candidate, prefix):
+            raise Denied("path_protected", f"destination is a protected resource ({prefix})")
+    for prefix in cfg["protected"]:
+        if _under(candidate, prefix):
+            raise Denied("path_protected", "destination is a protected resource")
+    if os.path.realpath(candidate) != candidate:
+        raise Denied("path_not_authorized", "path resolves elsewhere (symlink substitution)")
+    return candidate
+
+
+def _write_root_for(ent, candidate, caller_id):
+    """The LONGEST owning root (most specific wins), or a refusal."""
+    owners = [r for r in ent["roots"] if _under(candidate, r)]
+    if not owners:
+        raise Denied("path_not_authorized", f"destination is outside {caller_id}'s write roots")
+    return max(owners, key=len)
+
+
+def _open_dir_chain(root, rel_parts):
+    """Open `root`/rel_parts component by component with O_NOFOLLOW|O_DIRECTORY.
+
+    Every component is opened RELATIVE to the previous directory fd, so no path
+    substitution after validation can redirect the walk, and a symlink anywhere
+    in the chain is refused by the kernel (ELOOP/ENOTDIR) rather than followed.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    opened = []
+    try:
+        fd = os.open(root, flags)
+        opened.append(fd)
+        for comp in rel_parts:
+            if comp in ("", ".", ".."):
+                raise Denied("path_not_authorized", "unexpected path component")
+            fd = os.open(comp, flags, dir_fd=fd)
+            opened.append(fd)
+        return fd, opened
+    except Denied:
+        for fd in opened:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+    except OSError as e:
+        for fd in opened:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        code = "destination_not_directory" if e.errno in (errno.ENOTDIR, errno.ELOOP) else "destination_unavailable"
+        raise Denied(code, f"{e.__class__.__name__}: {e.strerror or ''}".strip())
+
+
+def _assert_dir_identity(dir_fd, absolute_path):
+    """The fd we will write through must still be the directory we authorized."""
+    try:
+        st_fd = os.fstat(dir_fd)
+        st_path = os.stat(absolute_path, follow_symlinks=False)
+    except FileNotFoundError:
+        raise Denied("destination_substituted", "destination directory vanished")
+    if (st_fd.st_dev, st_fd.st_ino) != (st_path.st_dev, st_path.st_ino):
+        raise Denied("destination_substituted", "destination directory was replaced")
+    return st_fd
+
+
+def _assert_dir_chain_trusted(st_fd, owner_uid):
+    """No other user may create/replace entry names in the destination directory."""
+    allowed = {0}
+    if owner_uid is not None:
+        allowed.add(owner_uid)
+    if os.geteuid() != 0:
+        allowed.add(os.geteuid())
+    if st_fd.st_uid not in allowed:
+        raise Denied("directory_untrusted", f"directory owned by uid {st_fd.st_uid}")
+    if st_fd.st_mode & 0o002:
+        raise Denied("directory_untrusted", "directory is world-writable")
+
+
+def _write_signature(st):
+    if st is None:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, stat.S_IFMT(st.st_mode))
+
+
+def _write_entry_state(dir_fd, name):
+    try:
+        return os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def _write_usage(roots):
+    """Bytes currently stored under the caller's roots (symlinks never followed)."""
+    total = 0
+    for root in roots:
+        stack = [root]
+        while stack:
+            current = stack.pop()
+            try:
+                it = os.scandir(current)
+            except OSError:
+                continue
+            with it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+    return total
+
+
+def sweep_write_temps(cfg):
+    """Remove `.*.maat-write-tmp-*` siblings left by an interrupted write.
+
+    A temp file is NEVER the final name, so removing it can never destroy a
+    valid artifact nor hide a completed write. Returns the names removed.
+    """
+    removed = []
+    for ent in cfg["callers"].values():
+        for root in ent["roots"]:
+            stack = [root]
+            while stack:
+                current = stack.pop()
+                try:
+                    it = os.scandir(current)
+                except OSError:
+                    continue
+                with it:
+                    for entry in it:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(entry.path)
+                                continue
+                            if WRITE_TMP_RE.match(entry.name):
+                                os.unlink(entry.path)
+                                removed.append(entry.path)
+                        except OSError:
+                            continue
+    return removed
+
+
+def _write_record(rec):
+    _write_ledger().append(rec)
+
+
+def _write_provenance(cfg, ent):
+    return {
+        "brokerPid": os.getpid(),
+        "socket": SOCK,
+        "brokerUid": os.getuid(),
+        "policy": cfg["path"],
+        "policySha256": cfg["sha256"],
+        "ledger": WRITE_LEDGER,
+        "authority": "root-owned per-agent write policy",
+        "worker": "in-process dirfd/O_NOFOLLOW atomic write (no shell, no subprocess)",
+        "testHooks": _write_test_hooks_active(),
+    }
+
+
+def handle_write_file(ent, caller_id, payload):
+    """Author ONE file under the caller's scoped workspace policy.
+
+    Order (each step is a gate, and every refusal is recorded):
+      1. closed schema (no uid/agent/origin/signature/mode can be expressed),
+      2. root-owned policy load + token actor binding,
+      3. path authorization (roots, peers, protected, normalization, symlinks),
+      4. content ceiling + per-agent quota,
+      5. destination validation through a dirfd (symlink / hardlink / type /
+         ownership / overwrite declaration),
+      6. atomic durable write (temp in the same dir, fsync, rename, fsync dir),
+      7. independent re-read of the ACTUAL artifact (sha256, bytes, mode, owner).
+    """
+    if isinstance(payload, str):
+        try:
+            req = json.loads(payload)
+        except ValueError:
+            raise Denied("schema_invalid", "payload is not valid JSON")
+    else:
+        req = payload
+    if not isinstance(req, dict):
+        raise Denied("schema_invalid", "payload must be a JSON object")
+    unknown = set(req) - WRITE_KEYS
+    if unknown:
+        raise Denied("schema_invalid", f"unexpected keys: {sorted(unknown)}")
+    for field in ("actionId", "correlationId"):
+        value = req.get(field)
+        if value is not None and not isinstance(value, str):
+            raise Denied("schema_invalid", f"{field} must be a string or null")
+    if req.get("op") not in WRITE_OPS:
+        raise Denied("schema_invalid", f"op must be one of {list(WRITE_OPS)}")
+    content = req.get("content")
+    if not isinstance(content, str):
+        raise Denied("schema_invalid", "content must be a string")
+    data = content.encode("utf-8")
+    sha = sha256_bytes(data)
+    requested = req.get("path")
+    action_id = req.get("actionId")
+    correlation_id = req.get("correlationId")
+
+    cfg = load_write_policy()
+    actor = (ent.get("actor") or cfg["callers"].get(caller_id, {}).get("actor") or "").strip()
+    if not actor:
+        raise Denied("caller_unbound", "token entry declares no actor")
+    declared = (cfg["callers"].get(caller_id) or {}).get("actor")
+    if not declared or actor != declared:
+        raise Denied("caller_unbound", "token actor is not the configured write actor")
+    agent = cfg["callers"][caller_id]["agentId"]
+
+    base = {
+        "kind": "file_write",
+        "certifiesEffect": False,
+        "action": "write_file",
+        "caller": caller_id,
+        "actor": actor,
+        "agentId": agent,
+        "actionId": action_id,
+        "correlationId": correlation_id,
+        "requestedPath": requested,
+    }
+
+    # Duplicate execution: one actionId is one write (idempotent replay). The
+    # REPLAY must return the same FACTUAL record the first call produced — a bare
+    # {duplicate:true} would make a legitimate retry look like a refusal and would
+    # hide the artifact that really exists.
+    if action_id:
+        prior = _write_ledger().lookup(caller_id, action_id)
+        if prior is not None:
+            if prior.get("contentSha256") == sha and prior.get("requestedPath") == requested:
+                return {
+                    "write": {
+                        "kind": "file_write",
+                        "certifiesEffect": False,
+                        "contentCorrectnessCertified": False,
+                        "writeId": prior.get("writeId"),
+                        "status": prior.get("status"),
+                        "caller": prior.get("caller"),
+                        "actor": prior.get("actor"),
+                        "agentId": prior.get("agentId"),
+                        "actionId": action_id,
+                        "correlationId": correlation_id,
+                        "canonicalPath": prior.get("canonicalPath"),
+                        "requestedPath": prior.get("requestedPath"),
+                        "contentSha256": prior.get("contentSha256"),
+                        "bytes": prior.get("bytes"),
+                        "overwrite": prior.get("overwrite"),
+                        "created": prior.get("created"),
+                        "mode": prior.get("mode"),
+                        "verification": prior.get("verification"),
+                        "provenance": prior.get("provenance"),
+                        "duplicate": True,
+                    }
+                }
+            raise Denied("action_id_reused", "actionId already executed for different content")
+
+    try:
+        canonical = authorize_write_path(cfg, caller_id, requested)
+        ent_cfg = cfg["callers"][caller_id]
+        max_bytes = ent_cfg["maxBytes"]
+        if len(data) > max_bytes:
+            raise Denied("content_too_large", f"{len(data)} > {max_bytes}")
+        overwrite = req.get("overwrite")
+        if overwrite is None:
+            overwrite = ent_cfg["overwrite"]
+        elif not isinstance(overwrite, bool):
+            raise Denied("schema_invalid", "overwrite must be a boolean")
+        elif overwrite and not ent_cfg["overwrite"]:
+            # The policy's `overwrite` is a CAP, not merely a default: a caller
+            # whose workspace policy forbids replacement cannot talk its way past
+            # that by declaring overwrite=true in the payload.
+            raise Denied(
+                "overwrite_not_permitted",
+                f"the write policy for {caller_id} forbids replacing existing content",
+            )
+        root = _write_root_for(ent_cfg, canonical, caller_id)
+        rel = os.path.relpath(canonical, root).split("/")
+        name = rel[-1]
+        parent_parts = rel[:-1]
+        parent_path = os.path.dirname(canonical)
+        target_uid, target_gid = _negotiate_owner(ent_cfg, caller_id)
+
+        dir_fd, opened = _open_dir_chain(root, parent_parts)
+        facts = None
+        try:
+            for fd in opened[:-1]:
+                _assert_dir_chain_trusted(os.fstat(fd), target_uid)
+            st_dir = _assert_dir_identity(dir_fd, parent_path)
+            _assert_dir_chain_trusted(st_dir, target_uid)
+
+            before = _write_entry_state(dir_fd, name)
+            if before is not None:
+                if stat.S_ISLNK(before.st_mode):
+                    raise Denied("destination_symlink", "destination is a symbolic link")
+                if stat.S_ISDIR(before.st_mode):
+                    raise Denied("destination_is_directory", "destination is a directory")
+                if not stat.S_ISREG(before.st_mode):
+                    raise Denied("destination_not_regular", "destination is not a regular file")
+                if before.st_nlink > 1:
+                    raise Denied("destination_hardlink", "destination is hardlinked to another name")
+                if target_uid is not None and before.st_uid != target_uid:
+                    raise Denied("destination_foreign_owner", f"destination owned by uid {before.st_uid}")
+                if not overwrite:
+                    raise Denied("overwrite_not_declared", "destination exists and overwrite was not declared")
+
+            usage = _write_usage(ent_cfg["roots"])
+            accounted = usage - (before.st_size if before is not None else 0)
+            if accounted + len(data) > ent_cfg["quotaBytes"]:
+                raise Denied(
+                    "quota_exceeded",
+                    f"{accounted + len(data)} > {ent_cfg['quotaBytes']} bytes for {agent}",
+                )
+
+            _write_test_pause("BEFORE_WRITE")
+
+            mode = ent_cfg["mode"]
+            tmp_name = f".{name}.maat-write-tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+            flags_tmp = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(tmp_name, flags_tmp, mode, dir_fd=dir_fd)
+            renamed = False
+            try:
+                if target_uid is not None or target_gid is not None:
+                    os.fchown(fd, target_uid if target_uid is not None else -1,
+                              target_gid if target_gid is not None else -1)
+                os.fchmod(fd, mode)
+                _write_test_pause("AFTER_TEMP")
+                view = memoryview(data)
+                off = 0
+                while off < len(data):
+                    off += os.write(fd, view[off:])
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            try:
+                # RACE CLOSURE: the destination must still be exactly what was
+                # validated. Anything that appeared, vanished, changed identity
+                # or changed type in the window is a substitution, not a write.
+                after = _write_entry_state(dir_fd, name)
+                if _write_signature(before) != _write_signature(after):
+                    raise Denied("destination_substituted", "destination changed between validation and write")
+                if after is not None and after.st_nlink > 1:
+                    raise Denied("destination_hardlink", "destination became hardlinked")
+                if after is not None and not stat.S_ISREG(after.st_mode):
+                    raise Denied("destination_substituted", "destination is no longer a regular file")
+                _write_test_pause("BEFORE_RENAME")
+                os.rename(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                renamed = True
+                os.fsync(dir_fd)
+                # INDEPENDENT RE-VERIFICATION of the ACTUAL artifact, through the
+                # SAME directory fd the rename happened in (never a re-resolved
+                # path), with O_NOFOLLOW on the final name.
+                facts = _verify_written(dir_fd, name, canonical, sha, len(data), mode,
+                                       target_uid, 1)
+            finally:
+                if not renamed:
+                    try:
+                        os.unlink(tmp_name, dir_fd=dir_fd)
+                    except OSError:
+                        pass
+        finally:
+            for fd in opened:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+        if facts is None:  # pragma: no cover — defensive: never certify blind
+            raise Denied("write_unverified", "artifact was not re-read")
+
+        if not facts["verified"]:
+            record = {
+                **base,
+                "event": "write_file",
+                "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "writeId": str(uuid.uuid4()),
+                "status": "written_unverified",
+                "canonicalPath": canonical,
+                "contentSha256": sha,
+                "bytes": len(data),
+                "overwrite": overwrite,
+                "created": before is None,
+                "verification": facts,
+                "provenance": _write_provenance(cfg, ent_cfg),
+            }
+            _write_record(record)
+            log({"event": "write_file_unverified", "caller": caller_id, "path": canonical,
+                 "sha256": sha, "detail": facts.get("detail")})
+            return {"write": {**base, "writeId": record["writeId"], "status": "written_unverified",
+                              "canonicalPath": canonical, "contentSha256": sha,
+                              "bytes": len(data), "overwrite": overwrite,
+                              "created": before is None, "verification": facts,
+                              "provenance": record["provenance"]}}
+
+        write_id = str(uuid.uuid4())
+        record = {
+            **base,
+            "event": "write_file",
+            "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "writeId": write_id,
+            "status": "written",
+            "canonicalPath": canonical,
+            "contentSha256": sha,
+            "bytes": len(data),
+            "overwrite": overwrite,
+            "created": before is None,
+            "mode": oct(mode),
+            "verification": facts,
+            "provenance": _write_provenance(cfg, ent_cfg),
+        }
+        _write_record(record)
+        log({"event": "write_file", "caller": caller_id, "actor": actor, "agentId": agent,
+             "path": canonical, "sha256": sha, "bytes": len(data),
+             "overwrite": overwrite, "created": before is None})
+        result = {
+            "kind": "file_write",
+            "certifiesEffect": False,
+            "contentCorrectnessCertified": False,
+            "writeId": write_id,
+            "status": "written",
+            "caller": caller_id,
+            "actor": actor,
+            "agentId": agent,
+            "actionId": action_id,
+            "correlationId": correlation_id,
+            "canonicalPath": canonical,
+            "requestedPath": requested,
+            "contentSha256": sha,
+            "bytes": len(data),
+            "overwrite": overwrite,
+            "created": before is None,
+            "mode": oct(mode),
+            "uid": facts.get("uid"),
+            "gid": facts.get("gid"),
+            "verification": facts,
+            "provenance": record["provenance"],
+        }
+        return {"write": result}
+    except Denied as d:
+        denial = {
+            **base,
+            "event": "write_file",
+            "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "writeId": str(uuid.uuid4()),
+            "status": "write_denied",
+            "deniedCode": d.code,
+            "deniedDetail": d.detail,
+            "contentSha256": sha,
+            "bytes": len(data),
+            "canonicalPath": None,
+            "provenance": _write_provenance(cfg, cfg["callers"][caller_id]),
+        }
+        try:
+            _write_record(denial)
+        except OSError:
+            pass
+        raise
+
+
+def _negotiate_owner(ent_cfg, caller_id):
+    """The owner the artifact must end up with, or a refusal.
+
+    Writing as another identity requires privilege. Without it the broker may
+    only produce files it owns itself, and it says so honestly by refusing when
+    the policy declares an owner it cannot enforce.
+    """
+    uid, gid = ent_cfg.get("uid"), ent_cfg.get("gid")
+    if uid is None:
+        return None, None
+    if os.geteuid() == 0:
+        return uid, gid
+    if uid != os.geteuid():
+        raise Denied(
+            "write_ownership_unenforceable",
+            f"policy declares uid {uid} but the broker runs unprivileged as {os.geteuid()}",
+        )
+    return uid, gid
+
+
+def _verify_written(dir_fd, name, path, expected_sha, expected_bytes, expected_mode, expected_uid, expected_nlink):
+    """Re-open and re-hash the artifact that actually landed. Facts, not trust.
+
+    The final name is opened RELATIVE to the directory fd the rename was performed
+    in (`dir_fd`), never by re-resolving a path: a directory swapped after the
+    rename cannot make this check read some other file.
+    """
+    facts = {"verified": False, "path": path, "expectedSha256": expected_sha,
+             "expectedBytes": expected_bytes, "expectedMode": oct(expected_mode)}
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(name, flags, dir_fd=dir_fd)
+    except OSError as e:
+        facts["detail"] = f"artifact not reopenable ({e.__class__.__name__})"
+        return facts
+    try:
+        st = os.fstat(fd)
+        chunks = []
+        remaining = expected_bytes + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        body = b"".join(chunks)
+    finally:
+        os.close(fd)
+    actual_sha = sha256_bytes(body)
+    facts.update({
+        "sha256": actual_sha,
+        "bytes": len(body),
+        "mode": oct(stat.S_IMODE(st.st_mode)),
+        "uid": st.st_uid,
+        "gid": st.st_gid,
+        "nlink": st.st_nlink,
+        "isRegularFile": stat.S_ISREG(st.st_mode),
+        "sha256Matches": actual_sha == expected_sha,
+        "bytesMatch": len(body) == expected_bytes,
+        "modeMatches": stat.S_IMODE(st.st_mode) == expected_mode,
+        "ownerMatches": expected_uid is None or st.st_uid == expected_uid,
+        "linkCountMatches": st.st_nlink == expected_nlink,
+    })
+    facts["verified"] = all([
+        facts["isRegularFile"], facts["sha256Matches"], facts["bytesMatch"],
+        facts["modeMatches"], facts["ownerMatches"], facts["linkCountMatches"],
+    ])
+    facts["detail"] = (
+        "artifact re-read: sha256, byte count, mode, owner and link count match"
+        if facts["verified"]
+        else "artifact re-read did NOT match the authorized content"
+    )
+    return facts
+
+
 # ───────────────────────── dispatcher ────────────────────────────────────────
 def handle(req):
     tokens = load_tokens()
@@ -1832,6 +2682,13 @@ def handle(req):
             res = handle_memory_write(ent, caller, _memory_payload(payload))
         elif action == "memory.recall":
             res = handle_memory_recall(ent, caller, _memory_payload(payload))
+        elif action == "write_file":
+            # Governed authorship of ONE file under the caller's root-owned
+            # scoped workspace policy. CONSEQUENTIAL, but the returned record
+            # certifies only that the bytes were placed/verified/fsync'd
+            # (`certifiesEffect: false`); semantic correctness of the content
+            # is never claimed here or by any downstream status.
+            res = handle_write_file(ent, caller, payload)
         else:
             return {"ok": False, "error": "no_such_effector"}
     except Denied as d:
@@ -1879,6 +2736,15 @@ def main():
         LD.reconcile_incomplete(log)
     except Exception as e:  # noqa: BLE001 — reconciliation is best effort
         log({"event": "reconcile_skipped", "reason": f"{e.__class__.__name__}"})
+    try:
+        # Temps left by an interrupted write are never the final name, so
+        # sweeping them can only remove an incomplete artifact.
+        _cfg = load_write_policy()
+        removed = sweep_write_temps(_cfg)
+        if removed:
+            log({"event": "write_temps_swept", "count": len(removed), "paths": removed})
+    except Exception as e:  # noqa: BLE001 — sweep is best effort, never fatal
+        log({"event": "write_sweep_skipped", "reason": f"{e.__class__.__name__}"})
     srv = socketserver.UnixStreamServer(SOCK, Handler)
     os.chmod(SOCK, 0o660)
     with open(os.path.join(ENV, "run", "broker.pid"), "w") as f:

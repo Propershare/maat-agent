@@ -405,6 +405,8 @@ export interface AgentSessionConfig {
 		memory?: boolean;
 		/** True only when the trusted composition serves governed `tool.collect`. */
 		collect?: boolean;
+		/** True only when the trusted composition serves governed `tool.write_file`. */
+		writeFile?: boolean;
 	};
 	/** When true, the session fails closed (zero tools) if governance is not installed (trusted config, not env). */
 	authoritativeGovernance?: boolean;
@@ -1213,6 +1215,8 @@ export class AgentSession {
 		observe?: boolean;
 		memory?: boolean;
 		collect?: boolean;
+		/** True only when the trusted composition serves governed `tool.write_file`. */
+		writeFile?: boolean;
 	};
 	/** When true, the session fails closed if the governance composition root is absent. */
 	public authoritativeGovernance = false;
@@ -1230,6 +1234,8 @@ export class AgentSession {
 			observe?: boolean;
 			memory?: boolean;
 			collect?: boolean;
+			/** True only when the trusted composition serves governed `tool.write_file`. */
+			writeFile?: boolean;
 		},
 		opts?: { authoritative?: boolean },
 	): void {
@@ -1248,6 +1254,7 @@ export class AgentSession {
 			observe: cfg.observe === true,
 			memory: cfg.memory === true,
 			collect: cfg.collect === true,
+			writeFile: cfg.writeFile === true,
 		};
 		if (opts?.authoritative) this.authoritativeGovernance = true;
 		this._governanceLocked = true;
@@ -1311,6 +1318,7 @@ export class AgentSession {
 				observe: config.governanceComposition.observe === true,
 				memory: config.governanceComposition.memory === true,
 				collect: config.governanceComposition.collect === true,
+				writeFile: config.governanceComposition.writeFile === true,
 			};
 			if (config.governanceComposition.authoritative) this.authoritativeGovernance = true;
 			this._governanceLocked = true;
@@ -9030,6 +9038,12 @@ export class AgentSession {
 						// denial. Neither is ever `verified`: the recipient's artifact is
 						// not an external effect this caller produced.
 						collect: name === "collect",
+						// The write_file tool speaks the write vocabulary: a completed
+						// write => `written`, a broker refusal `WRITE_DENIAL` => denial,
+						// a `WRITE_UNVERIFIED` => uncertainty. Never `verified` on its
+						// own terms; the basis is `written_artifact_verified` only when
+						// the broker read the artifact back.
+						writeFile: name === "write_file",
 					}),
 				);
 			}
@@ -9137,6 +9151,12 @@ export class AgentSession {
 				// authority: the broker wraps it below and performs
 				// `delegate.collect` against ITS OWN delivery ledger.
 				...(this._governanceService?.collect === true ? { collect: true } : {}),
+				// The `write_file` definition exists ONLY in a governed session
+				// whose trusted composition serves governed `tool.write_file`
+				// (MAAT_WRITE_GOVERNED opt-in). It carries no direct handler and no
+				// path authority: the broker wraps it below and performs
+				// `tool.write_file` against ITS OWN root-owned write policy.
+				...(this._governanceService?.writeFile === true ? { writeFile: true } : {}),
 			});
 		}
 

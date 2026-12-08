@@ -76,6 +76,17 @@ export {
 	truncateLine,
 	truncateTail,
 } from "./truncate.js";
+export {
+	assertWriteFileParams,
+	createWriteFileToolDefinition,
+	isWriteFileTool,
+	WRITE_FILE_MAX_BYTES,
+	WRITE_FILE_TOOL_NAME,
+	WriteFileRequiresGovernanceError,
+	type WriteFileToolDetails,
+	type WriteFileToolInput,
+	writeFileParameters,
+} from "./write-file.js";
 
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { createDelegateToolDefinition } from "../../maat/delegate-tool.js";
@@ -86,10 +97,11 @@ import { createIpythonToolDefinition, type IpythonToolOptions } from "./ipython.
 import { createMemoryToolDefinition } from "./memory.js";
 import { createObserveToolDefinition } from "./observe.js";
 import { createReadToolDefinition, type ReadToolOptions } from "./read.js";
+import { createWriteFileToolDefinition } from "./write-file.js";
 
 export type Tool = AgentTool<any>;
 export type ToolDef = ToolDefinition<any, any>;
-export type ToolName = "ipython" | "bash" | "read" | "delegate" | "observe" | "memory" | "collect";
+export type ToolName = "ipython" | "bash" | "read" | "delegate" | "observe" | "memory" | "collect" | "write_file";
 
 export interface ToolsOptions {
 	ipython?: IpythonToolOptions;
@@ -130,6 +142,15 @@ export interface ToolsOptions {
 	 * that delegation.
 	 */
 	collect?: boolean;
+	/**
+	 * Include the governed file-authorship tool (`write_file`) — the bounded
+	 * alternative to shell redirection for model-authored content. Only set this
+	 * for sessions whose tool execution is routed through the mandatory broker:
+	 * the definition carries no path authority and no direct handler (it fails
+	 * closed), so a file is written ONLY as the broker action `write_file` under
+	 * a root-owned per-agent workspace policy.
+	 */
+	writeFile?: boolean;
 }
 
 export function createAllToolDefinitions(cwd: string, options?: ToolsOptions): Record<string, ToolDef> {
@@ -151,6 +172,9 @@ export function createAllToolDefinitions(cwd: string, options?: ToolsOptions): R
 	}
 	if (options?.collect === true) {
 		definitions.collect = createCollectToolDefinition();
+	}
+	if (options?.writeFile === true) {
+		definitions.write_file = createWriteFileToolDefinition();
 	}
 	return definitions;
 }

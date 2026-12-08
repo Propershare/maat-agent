@@ -28,6 +28,12 @@ import type { GovernedActionOutcome, GovernedActionService } from "./governed-ac
  * The artifact's own `state` (pending | completed | failed | uncertain) rides in
  * the basis and the record, and collection is never an effect — so it is never
  * `verified`, whatever the recipient wrote.
+ *
+ * `written` does the same for governed file AUTHORSHIP: the broker placed the
+ * bytes, fsync'd them and independently re-read the artifact (sha256, bytes,
+ * mode, owner, link count). That proves the write landed exactly as authorized —
+ * it certifies NOTHING about whether the authored content is correct, so the
+ * status is `written` (basis `written_artifact_verified`), never `verified`.
  */
 export type GovernanceExecutionStatus =
 	| "verified"
@@ -35,6 +41,7 @@ export type GovernanceExecutionStatus =
 	| "recorded"
 	| "recalled"
 	| "collected"
+	| "written"
 	| "unverified"
 	| "denial"
 	| "failure"
@@ -71,6 +78,19 @@ const MEMORY_DENIAL = /^memory_denied/;
  * malformed — nothing was read.
  */
 const COLLECT_DENIAL = /^collect_denied/;
+
+/**
+ * Broker/composition refusals of a governed WRITE. A refusal is a denial:
+ * nothing was placed (symlink, hardlink, traversal, protected path, peer
+ * workspace, overwrite not declared, oversize, quota, unregistered writer).
+ */
+const WRITE_DENIAL = /^write_denied/;
+
+/**
+ * A write whose bytes may be on disk but whose own independent re-read did not
+ * confirm them. That is uncertainty, never a completed write.
+ */
+const WRITE_UNVERIFIED = /^write_unverified/;
 
 export interface GovernanceExecutionState {
 	status: GovernanceExecutionStatus;
@@ -140,6 +160,8 @@ export function deriveGovernanceExecutionStatus(input: {
 	if (OBSERVE_DENIAL.test(reason)) return { status: "denial", basis };
 	if (MEMORY_DENIAL.test(reason)) return { status: "denial", basis };
 	if (COLLECT_DENIAL.test(reason)) return { status: "denial", basis };
+	if (WRITE_DENIAL.test(reason)) return { status: "denial", basis };
+	if (WRITE_UNVERIFIED.test(reason)) return { status: "uncertainty", basis };
 	if (input.denied) return { status: "denial", basis };
 	return { status: "failure", basis };
 }
@@ -217,6 +239,13 @@ export interface BrokerAgentToolOptions {
 	 * never `verified`: the recipient's artifact is data, not an external effect.
 	 */
 	collect?: boolean;
+	/**
+	 * Governed file AUTHORSHIP (`{path, content, overwrite?}` -> broker
+	 * `write_file`). A completed write is reported as `written` (basis
+	 * `written_artifact_verified`), never `verified`: the broker proved the bytes
+	 * were placed and re-read, not that the authored content is correct.
+	 */
+	writeFile?: boolean;
 }
 
 /** AgentTool that enters the mandatory GovernedActionService broker path. */
@@ -282,6 +311,17 @@ export function createBrokerAgentTool(options: BrokerAgentToolOptions): AgentToo
 					const recordState = (result.result as { collect?: { state?: unknown } } | undefined)?.collect?.state;
 					state.status = "collected";
 					state.basis = state.basis ?? `collect_${typeof recordState === "string" ? recordState : "unknown"}`;
+				}
+				state.modelTextCertified = false;
+			}
+			if (options.writeFile === true) {
+				// Authorship vocabulary: a completed write is `written` with the basis
+				// that the artifact was independently re-read. It is NEVER `verified`:
+				// placing bytes correctly says nothing about whether the content is
+				// right, useful or safe to execute.
+				if (result.ok) {
+					state.status = "written";
+					state.basis = "written_artifact_verified";
 				}
 				state.modelTextCertified = false;
 			}

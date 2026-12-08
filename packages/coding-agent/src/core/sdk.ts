@@ -362,6 +362,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				observe?: boolean;
 				memory?: boolean;
 				collect?: boolean;
+				/** True only when the trusted composition serves governed `tool.write_file`. */
+				writeFile?: boolean;
 		  }
 		| undefined;
 	let governanceInitError: string | undefined;
@@ -416,6 +418,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				// Governed delegation-result collection exists ONLY when the trusted
 				// composition resolved the broker collect transport (MAAT_COLLECT_GOVERNED).
 				collect: pilot.collectEnabled,
+				// Governed write_file exists ONLY when the trusted composition
+				// served the broker write transport (MAAT_WRITE_GOVERNED).
+				writeFile: pilot.writeFileEnabled,
 			};
 			// Pilot exposes only the implemented governed execution + observation tools
 			// (bash, read). IPython stays in source but is not advertised to the
@@ -430,6 +435,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				...(pilot.observeEnabled ? ["observe"] : []),
 				...(pilot.memoryEnabled ? ["memory"] : []),
 				...(pilot.collectEnabled ? ["collect"] : []),
+				...(pilot.writeFileEnabled ? ["write_file"] : []),
 			];
 			if (pilot.observeEnabled) {
 				const allowed = new Set(allowedToolNames ?? initialActiveToolNames);
@@ -449,6 +455,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			if (pilot.collectEnabled) {
 				const allowed = new Set(allowedToolNames ?? initialActiveToolNames);
 				allowed.add("collect");
+				allowedToolNames = [...allowed];
+			}
+			if (pilot.writeFileEnabled) {
+				const allowed = new Set(allowedToolNames ?? initialActiveToolNames);
+				allowed.add("write_file");
 				allowedToolNames = [...allowed];
 			}
 		} catch (error) {
