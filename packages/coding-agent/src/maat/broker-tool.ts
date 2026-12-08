@@ -22,19 +22,26 @@ import type { GovernedActionOutcome, GovernedActionService } from "./governed-ac
  * proves the runtime persisted one record under the broker's own identity, and
  * a completed recall proves the caller's own rows were read. Neither is an
  * effect, so neither is ever `verified`.
+ *
+ * `collected` does the same for governed delegation-result COLLECTION: the
+ * broker read the recipient's artifact for a delegation THIS caller dispatched.
+ * The artifact's own `state` (pending | completed | failed | uncertain) rides in
+ * the basis and the record, and collection is never an effect — so it is never
+ * `verified`, whatever the recipient wrote.
  */
 export type GovernanceExecutionStatus =
 	| "verified"
 	| "observed"
 	| "recorded"
 	| "recalled"
+	| "collected"
 	| "unverified"
 	| "denial"
 	| "failure"
 	| "uncertainty";
 
 /** Pilot/Stage 2C vocabulary that may prefix a governed reason (`<status>:<basis>`). */
-const PILOT_REASON_STATUSES = new Set(["effect_verified", "effect_unverified", "denied"]);
+const PILOT_REASON_STATUSES = new Set(["effect_verified", "effect_unverified", "denied", "refused"]);
 
 /** Bases that mean "the outcome could not be established" (unknown, not refuted). */
 const UNCERTAIN_BASES = new Set(["no_verification_supplied", "oracle_verified_but_outcome_not_committed"]);
@@ -57,6 +64,13 @@ const OBSERVE_DENIAL = /^observe_denied/;
  * nothing was recorded and nothing was read (no effect was ever in scope).
  */
 const MEMORY_DENIAL = /^memory_denied/;
+
+/**
+ * Broker/composition refusals of a governed COLLECT. A refusal is a denial:
+ * the caller does not own that delegation, the recipient is unknown, the id is
+ * malformed — nothing was read.
+ */
+const COLLECT_DENIAL = /^collect_denied/;
 
 export interface GovernanceExecutionState {
 	status: GovernanceExecutionStatus;
@@ -92,6 +106,8 @@ function splitPilotReason(reason: string): { status?: string; basis?: string } {
  *   3. `effect_unverified` splits into `unverified` (the oracle positively
  *      refuted the declared consequence) and `uncertainty` (outcome unknown or
  *      not committed);
+ *   3b. a PRE-EXECUTION `refused` status is a `denial`: no trusted declaration
+ *      existed, so nothing was released and the handler never ran;
  *   4. pre-effect infrastructure errors are `failure`;
  *   5. any remaining refusal is `denial`; everything else is `failure`.
  */
@@ -109,6 +125,12 @@ export function deriveGovernanceExecutionStatus(input: {
 	if (input.ok) return { status: "verified", basis };
 	if (pilotStatus === "effect_verified") return { status: "verified", basis };
 	if (pilotStatus === "denied") return { status: "denial", basis };
+	// PRE-EXECUTION refusal: no trusted declaration authorized the effect, so the
+	// handler never ran. It is a denial (nothing happened), but its basis keeps the
+	// gate visible so a refusal is never confused with an unverified attempt.
+	if (pilotStatus === "refused") {
+		return { status: "denial", basis: basis ?? "pre_execution_authorization_gate:no_trusted_declaration" };
+	}
 	if (pilotStatus === "effect_unverified") {
 		const uncertain = basis !== undefined && UNCERTAIN_BASES.has(basis);
 		return { status: uncertain ? "uncertainty" : "unverified", basis };
@@ -117,6 +139,7 @@ export function deriveGovernanceExecutionStatus(input: {
 	if (SCOPE_DENIAL.test(reason)) return { status: "denial", basis };
 	if (OBSERVE_DENIAL.test(reason)) return { status: "denial", basis };
 	if (MEMORY_DENIAL.test(reason)) return { status: "denial", basis };
+	if (COLLECT_DENIAL.test(reason)) return { status: "denial", basis };
 	if (input.denied) return { status: "denial", basis };
 	return { status: "failure", basis };
 }
@@ -188,6 +211,12 @@ export interface BrokerAgentToolOptions {
 	 * `verified`: the record is runtime state, not an external effect.
 	 */
 	memory?: boolean;
+	/**
+	 * Governed delegation-result COLLECTION (`{delegationId}` -> broker
+	 * `delegate.collect`). A completed collection is reported as `collected`,
+	 * never `verified`: the recipient's artifact is data, not an external effect.
+	 */
+	collect?: boolean;
 }
 
 /** AgentTool that enters the mandatory GovernedActionService broker path. */
@@ -241,6 +270,18 @@ export function createBrokerAgentTool(options: BrokerAgentToolOptions): AgentToo
 					const op = (params as { op?: unknown } | null)?.op;
 					state.status = op === "recall" ? "recalled" : "recorded";
 					state.basis = state.basis ?? (op === "recall" ? "memory_scoped" : "memory_persisted");
+				}
+				state.modelTextCertified = false;
+			}
+			if (options.collect === true) {
+				// Collection vocabulary: a completed collection is `collected`. It is
+				// NEVER `verified` — the record only says which of pending / completed /
+				// failed / uncertain holds for the recipient's artifact, and its basis
+				// carries that state so "pending" can never be read as a result.
+				if (result.ok) {
+					const recordState = (result.result as { collect?: { state?: unknown } } | undefined)?.collect?.state;
+					state.status = "collected";
+					state.basis = state.basis ?? `collect_${typeof recordState === "string" ? recordState : "unknown"}`;
 				}
 				state.modelTextCertified = false;
 			}

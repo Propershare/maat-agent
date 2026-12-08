@@ -31,6 +31,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
 import { isAbsolute as isAbsolutePath, join as joinPath, resolve as resolvePath } from "node:path";
 import { promisify } from "node:util";
+import { assertCollectParams, COLLECT_STATES } from "../core/tools/collect.js";
 import { assertMemoryParams } from "../core/tools/memory.js";
 import { assertObserveParams } from "../core/tools/observe.js";
 import {
@@ -67,20 +68,64 @@ import {
 	GovernedDelegationDispatcher,
 } from "./delegation.js";
 import { type BrokerClient, GovernedActionService } from "./governed-actions.js";
-import { describePilotConsequence, type PilotEffectIntent, verifyPilotEffect } from "./pilot-effect-verification.js";
+import {
+	describePilotConsequence,
+	type PilotEffectIntent,
+	sha256Text,
+	verifyPilotEffect,
+} from "./pilot-effect-verification.js";
 
 const execFileAsync = promisify(execFile);
 
 /** Operations with an external consequence. These are the only ones Stage 2C governs. */
 const CONSEQUENTIAL_TOOLS = new Set(["bash"]);
 
+/**
+ * Trusted authorization that released ONE consequential attempt.
+ *
+ * `intentDigest` is the sha256 of the normalized declaration the trusted
+ * composition root resolved for these exact params, so the durable record
+ * names the declaration rather than trusting a re-derivation later.
+ */
+export interface PilotAuthorization {
+	/** Where the declaration came from (operator file path, or the composition root). */
+	source: string;
+	/** sha256 over the normalized declared intent (path/content/sha256/owner). */
+	intentDigest: string;
+	/** Human-readable intended consequence bound to the digest. */
+	intendedConsequence: string;
+}
+
+/**
+ * Durable pre-execution line, appended BEFORE any Stage 2B release claim or
+ * handler invocation. Its presence is the only proof that an effect was
+ * authorized before it could run; its absence next to a consequential request
+ * means nothing was released.
+ */
+export interface PilotPreExecutionAuthorization {
+	actionId: string;
+	correlationId: string;
+	toolName: string;
+	phase: "pre_execution_authorization";
+	status: "authorized";
+	authorization: PilotAuthorization;
+	recordedAt: string;
+	modelTextCertified: false;
+}
+
 /** Authoritative outcome of one pilot execution, exported independently of model text. */
 export interface PilotExecutionStatus {
 	actionId: string;
 	correlationId: string;
 	toolName: string;
-	/** effect_verified = independent oracle established the declared consequence. */
-	status: "effect_verified" | "effect_unverified" | "denied";
+	/**
+	 * effect_verified      = independent oracle established the declared consequence.
+	 * effect_unverified    = authorized attempt; consequence not established.
+	 * denied               = the governed path refused after the attempt began.
+	 * refused              = PRE-EXECUTION refusal: no trusted declaration existed,
+	 *                        so nothing was released and the handler never ran.
+	 */
+	status: "effect_verified" | "effect_unverified" | "denied" | "refused";
 	/** Why the status holds (oracle basis, containment denial, pre-effect governance denial). */
 	basis: string;
 	/** Raw Stage 2C result reason (never a success claim by itself). */
@@ -94,6 +139,14 @@ export interface PilotExecutionStatus {
 	observed?: Record<string, unknown>;
 	/** Durable ExecutionOutcomeJournal records written for this attempt. */
 	eoj: Array<{ kind: string; hash: string; sequence: number }>;
+	/**
+	 * Trusted authorization that released this effect, written as a durable
+	 * status line BEFORE the handler ran. Absent = nothing was released (either a
+	 * pre-execution refusal, or an operation with no external consequence).
+	 */
+	authorization?: PilotAuthorization;
+	/** Phase marker for the pre-execution refusal line (`status: "refused"`). */
+	phase?: "pre_execution_refusal";
 	recordedAt: string;
 	/** Always false: model/handler text never certifies an effect. */
 	modelTextCertified: false;
@@ -114,16 +167,28 @@ export interface PilotCompositionOptions {
 	leaseExpiryMs?: number;
 	/**
 	 * Principal that must own an observed effect (e.g. `maat-agent` under real
-	 * containment). Without it the oracle cannot establish ownership and every
-	 * consequential attempt closes uncertain (fail closed).
+	 * containment). Without it the oracle cannot establish ownership, so an
+	 * AUTHORIZED attempt still closes uncertain (fail closed) — it is never
+	 * treated as verified.
 	 */
 	effectOwner?: { uid?: number; name?: string };
 	/**
 	 * Operation-specific intended-consequence declaration (trusted composition
-	 * root). Absent for an operation => no effect contract => the attempt closes
-	 * uncertain (`external_effect_unverified`), never success.
+	 * root).
+	 *
+	 * AUTHORIZATION GATE: a consequential operation whose params resolve to NO
+	 * declaration here is NOT authorized, so it is refused BEFORE any release
+	 * claim or handler invocation (`status: "refused"`, zero external effect).
+	 * A declaration that exists but carries no content/owner commitment is
+	 * still authorized: it runs and closes uncertain exactly as before.
 	 */
 	effectIntents?: Record<string, (params: unknown) => PilotEffectIntent | undefined>;
+	/**
+	 * Provenance of the declarations above (operator file path in production).
+	 * Recorded verbatim in the durable pre-execution authorization line so an
+	 * auditor can tell WHICH authority released an effect. Never model-reachable.
+	 */
+	effectIntentSource?: string;
 	/**
 	 * D10 reconciler authority (design §8.5, REV-1). Supplying it wires the
 	 * accepted `Reconciler` into the SAME outcome journal (attestationVerifier +
@@ -207,6 +272,29 @@ export interface PilotCompositionOptions {
 		python?: string;
 		timeoutMs?: number;
 	};
+	/**
+	 * Governed delegation-RESULT transport (`tool.collect` -> broker action
+	 * `delegate.collect`). Supplying it registers the `collect` operation and the
+	 * `tool.collect` policy allow rule; absent, a collect call fails closed as
+	 * "operation not allowlisted".
+	 *
+	 * The model names ONLY the delegationId it was given. The broker decides from
+	 * ITS ledger whether THIS caller dispatched that delegation, then reads the
+	 * result from the recipient's own outbox. The returned record carries a
+	 * distinct `state` (pending | completed | failed | uncertain) and
+	 * `certifiesEffect: false`: collecting is an observation of the recipient's
+	 * artifact, never an effect.
+	 */
+	collect?: {
+		/** Trusted broker socket for THIS caller. */
+		socketPath: string;
+		/** File holding this caller's broker token (systemd LoadCredential `brokertoken`). */
+		tokenFile: string;
+		/** Root-owned broker client helper. */
+		clientPath?: string;
+		python?: string;
+		timeoutMs?: number;
+	};
 }
 
 /** One authority-side reconciliation request (never reachable from model text). */
@@ -259,6 +347,8 @@ export interface PilotComposition {
 	observeEnabled: boolean;
 	/** True only when a governed memory transport was resolved/supplied. */
 	memoryEnabled: boolean;
+	/** True only when a governed delegation-result transport was resolved/supplied. */
+	collectEnabled: boolean;
 	/** Last authoritative status asserted for an execution (undefined before any run). */
 	lastStatus?: PilotExecutionStatus;
 	statusFor(actionId: string): PilotExecutionStatus | undefined;
@@ -291,7 +381,12 @@ const pilotPolicyRules: MaatPolicyRule[] = [
  * only when the corresponding operation is actually wired, so an unwired call
  * can never be allowed by a stale rule.
  */
-function buildPilotPolicy(withDelegation: boolean, withObserve: boolean, withMemory: boolean): MaatPolicyDocument {
+function buildPilotPolicy(
+	withDelegation: boolean,
+	withObserve: boolean,
+	withMemory: boolean,
+	withCollect: boolean,
+): MaatPolicyDocument {
 	const conditional: MaatPolicyRule[] = [];
 	if (withDelegation) {
 		conditional.push({
@@ -318,6 +413,15 @@ function buildPilotPolicy(withDelegation: boolean, withObserve: boolean, withMem
 			// biome-ignore lint/suspicious/noThenProperty: `then` is the policy verdict field, not a thenable
 			then: "allow",
 			reason: "authorized governed memory consolidation under the broker's own identity",
+		});
+	}
+	if (withCollect) {
+		conditional.push({
+			id: "allow-collect",
+			when: { action: "tool.collect" },
+			// biome-ignore lint/suspicious/noThenProperty: `then` is the policy verdict field, not a thenable
+			then: "allow",
+			reason: "authorized governed collection of a delegation this caller dispatched",
 		});
 	}
 	return {
@@ -361,6 +465,25 @@ function resolveObserveTransport(): PilotCompositionOptions["observe"] {
  */
 function resolveMemoryTransport(): PilotCompositionOptions["memory"] {
 	if (process.env.MAAT_MEMORY_GOVERNED?.trim() !== "1") return undefined;
+	const base = resolveObserveTransport();
+	if (!base) return undefined;
+	return base;
+}
+
+/**
+ * Default delegation-result transport — BROKER ONLY, and OPT-IN through the
+ * trusted unit environment (`MAAT_COLLECT_GOVERNED=1`, set for the delegating
+ * agent only).
+ *
+ * There is no in-process result-read path: the result is read by the trusted
+ * broker, which checks ITS OWN delivery ledger for the caller that dispatched
+ * that delegation and opens only the recipient's registered outbox. The switch
+ * is deliberately NOT model-reachable and NOT implied by the presence of a
+ * broker socket: an agent that never delegated must not advertise a tool that
+ * could only ever be denied.
+ */
+function resolveCollectTransport(): PilotCompositionOptions["collect"] {
+	if (process.env.MAAT_COLLECT_GOVERNED?.trim() !== "1") return undefined;
 	const base = resolveObserveTransport();
 	if (!base) return undefined;
 	return base;
@@ -415,6 +538,23 @@ function releaseClaimLineHash(claimJournalPath: string, intentId: string): strin
 	return undefined;
 }
 
+/**
+ * sha256 over the NORMALIZED declaration, so the durable authorization record
+ * names an exact intent rather than a human description of one. JSON of an
+ * array of primitives is stable across runs (no key-ordering hazard).
+ */
+function intentDigestOf(intent: PilotEffectIntent): string {
+	return sha256Text(
+		JSON.stringify([
+			intent.path,
+			intent.content ?? null,
+			intent.sha256 ?? null,
+			intent.ownerUid ?? null,
+			intent.ownerName ?? null,
+		]),
+	);
+}
+
 /** Does this handler failure text show the contained plane refusing the operation? */
 function looksLikeContainmentDenial(text: string | undefined): boolean {
 	if (!text) return false;
@@ -443,10 +583,12 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 
 	const observeTransport = options.observe ?? resolveObserveTransport();
 	const memoryTransport = options.memory ?? resolveMemoryTransport();
+	const collectTransport = options.collect ?? resolveCollectTransport();
 	const pilotPolicy = buildPilotPolicy(
 		Boolean(options.delegation),
 		Boolean(observeTransport),
 		Boolean(memoryTransport),
+		Boolean(collectTransport),
 	);
 
 	const evidence = new GitMaatEvidenceLog(`${stateRoot}/evidence/pilot-evidence.jsonl`);
@@ -832,6 +974,92 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 		});
 	}
 
+	// Governed delegation-result collection (`tool.collect`): registered ONLY when
+	// a trusted broker transport is available AND the operator opted this agent in
+	// (MAAT_COLLECT_GOVERNED=1). The operation reads NOTHING itself — it validates
+	// the CLOSED schema (a single canonical lowercase uuid) and hands the BARE id
+	// to the trusted broker as `delegate.collect`. Ownership (did THIS caller
+	// dispatch that delegation?), recipient resolution and the outbox path all
+	// live in the broker's own ledger/registry; the record is `kind:
+	// "delegate_collect"` with `certifiesEffect: false` and a distinct `state`
+	// (pending | completed | failed | uncertain), so "no answer yet" can never be
+	// read as success.
+	if (collectTransport) {
+		const client = collectTransport.clientPath ?? "/usr/local/lib/maat/bin/broker-client.py";
+		const python = collectTransport.python ?? "python3";
+		const timeout = collectTransport.timeoutMs ?? 30_000;
+		operations.set("collect", {
+			async run(params: unknown): Promise<unknown> {
+				// Anything but `{delegationId: <canonical lowercase uuid>}` is refused
+				// here as well as in the broker: a path, actor, token or extra field
+				// cannot be expressed.
+				assertCollectParams(params);
+				let stdout: string;
+				try {
+					const out = (await execFileAsync(
+						python,
+						[
+							client,
+							"--sock",
+							collectTransport.socketPath,
+							"--token-file",
+							collectTransport.tokenFile,
+							"--action",
+							"delegate.collect",
+							// BARE uuid: the client sends the payload text verbatim, and the
+							// broker accepts only a uuid there — no JSON object, no path.
+							"--payload",
+							params.delegationId,
+						],
+						{ encoding: "utf8", timeout, maxBuffer: 4 * 1024 * 1024 },
+					)) as unknown as { stdout: string };
+					stdout = out.stdout;
+				} catch (error) {
+					// The broker/client did not complete: an infrastructure failure, never
+					// a completed collection and never an effect.
+					throw new Error(
+						`collect_failed: broker transport error: ${error instanceof Error ? error.message : String(error)}`,
+					);
+				}
+				let response: {
+					ok?: boolean;
+					error?: string;
+					detail?: string;
+					result?: { collect?: Record<string, unknown> };
+				};
+				try {
+					response = JSON.parse(stdout.trim().split("\n").pop() ?? "{}");
+				} catch {
+					throw new Error("collect_failed: broker returned unparseable output");
+				}
+				if (response.ok !== true) {
+					// A refusal is a DENIAL (nothing was collected): the caller does not own
+					// that delegation, the recipient is unknown, or the id is malformed.
+					throw new Error(
+						`collect_denied: ${response.error ?? "unknown"}${response.detail ? ` (${response.detail})` : ""}`,
+					);
+				}
+				const collect = response.result?.collect;
+				const state = collect?.state;
+				// The broker must return a real collection record with a known state and
+				// must certify NO effect. Anything else is refused: a collected artifact
+				// is never an effect.
+				if (
+					!collect ||
+					collect.kind !== "delegate_collect" ||
+					collect.certifiesEffect !== false ||
+					typeof state !== "string" ||
+					!(COLLECT_STATES as readonly string[]).includes(state)
+				) {
+					throw new Error(
+						"collect_denied: broker returned no delegate_collect record (known state and certifiesEffect false required)",
+					);
+				}
+				return { collect };
+			},
+		});
+	}
+
 	// Every registered operation (bash/read and, when enabled, delegate) must be
 	// present in the tool handler map — otherwise GovernedToolRuntime treats the
 	// call as "operation not allowlisted".
@@ -865,6 +1093,7 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 			brokerResult?: BrokerResult;
 			oracle?: EffectVerificationOutcome;
 			intendedConsequence?: string;
+			authorization?: PilotAuthorization;
 		},
 	): Promise<PilotExecutionStatus> => {
 		let eoj: Array<{ kind: string; hash: string; sequence: number }> = [];
@@ -890,6 +1119,7 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 			logicalIdentity: stage.logicalIdentity,
 			releaseId: context.request.releaseClaim.releaseId,
 			intendedConsequence: context.intendedConsequence,
+			...(context.authorization ? { authorization: context.authorization } : {}),
 			observed: context.oracle?.observed,
 			eoj,
 			recordedAt: new Date().toISOString(),
@@ -961,12 +1191,69 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 			const intentFor = options.effectIntents?.[request.toolName];
 			const effectIntent = intentFor?.(request.params);
 			const ownerDefaults = { ownerUid: options.effectOwner?.uid, ownerName: options.effectOwner?.name };
-			const contract: EffectEvidenceContract | undefined = effectIntent
-				? {
-						intendedConsequence: describePilotConsequence(effectIntent, ownerDefaults),
-						verify: () => verifyPilotEffect(effectIntent, ownerDefaults),
-					}
-				: undefined;
+
+			// ---------------------------------------------------------------
+			// PRE-EXECUTION AUTHORIZATION GATE (fail closed).
+			//
+			// A consequential operation is RELEASED only when the trusted
+			// composition root declares its intended consequence for these exact
+			// params. That declaration IS the authorization; verifying the effect
+			// afterwards is a separate, later question.
+			//
+			// Without a declaration the request must be refused HERE: no Stage 2B
+			// release claim, no Stage 2C attempt, no handler invocation. The old
+			// behaviour (claim, run, then classify `effect_unverified`) was a
+			// fail-open: authorization and verification were collapsed, so an
+			// undeclared effect landed first and was merely called uncertain.
+			// ---------------------------------------------------------------
+			if (!effectIntent) {
+				const refusal: PilotExecutionStatus = {
+					actionId: request.actionId,
+					correlationId: request.correlationId,
+					toolName: request.toolName,
+					status: "refused",
+					basis: "pre_execution_authorization_gate:no_trusted_declaration",
+					reason: "refused:pre_execution_authorization_gate:no_trusted_declaration",
+					eoj: [],
+					phase: "pre_execution_refusal",
+					recordedAt: new Date().toISOString(),
+					modelTextCertified: false,
+				};
+				statuses.set(request.actionId, refusal);
+				// Durable audit line for a refusal that produced NO external effect.
+				appendStatusLine(statusLogPath, JSON.stringify(refusal));
+				return {
+					ok: false,
+					denied: true,
+					executed: false,
+					reason: refusal.reason,
+					executionStatus: refusal,
+				};
+			}
+
+			const intendedConsequence = describePilotConsequence(effectIntent, ownerDefaults);
+			const authorization: PilotAuthorization = {
+				source: options.effectIntentSource?.trim() || "composition:trusted_effect_intents",
+				intentDigest: intentDigestOf(effectIntent),
+				intendedConsequence,
+			};
+			// Durable proof that authorization EXISTED BEFORE the effect could run.
+			const authorizationLine: PilotPreExecutionAuthorization = {
+				actionId: request.actionId,
+				correlationId: request.correlationId,
+				toolName: request.toolName,
+				phase: "pre_execution_authorization",
+				status: "authorized",
+				authorization,
+				recordedAt: new Date().toISOString(),
+				modelTextCertified: false,
+			};
+			appendStatusLine(statusLogPath, JSON.stringify(authorizationLine));
+
+			const contract: EffectEvidenceContract = {
+				intendedConsequence,
+				verify: () => verifyPilotEffect(effectIntent, ownerDefaults),
+			};
 
 			const attemptId = `attempt:${request.binding.actionId}:${randomBytes(6).toString("hex")}`;
 			const descriptor: Stage2CExecuteDescriptor = {
@@ -986,7 +1273,7 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 					toolName: request.toolName,
 					policyVersion: pilotPolicy.version,
 				},
-				...(contract ? { effectVerification: contract } : {}),
+				effectVerification: contract,
 			};
 			const identity = layer.logicalIdentityFor(descriptor);
 
@@ -1029,12 +1316,10 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 
 			// Re-observe with the same contract to keep the facts the layer judged
 			// (the layer records only verified:true/false; the export carries the facts).
-			if (contract?.verify) {
-				try {
-					oracle = await contract.verify();
-				} catch {
-					oracle = undefined;
-				}
+			try {
+				oracle = contract.verify ? await contract.verify() : undefined;
+			} catch {
+				oracle = undefined;
 			}
 
 			const status = await classify(stage, {
@@ -1043,7 +1328,8 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 				releaseClaimed,
 				brokerResult,
 				oracle,
-				intendedConsequence: contract?.intendedConsequence,
+				intendedConsequence,
+				authorization,
 			});
 			statuses.set(request.actionId, status);
 			appendStatusLine(statusLogPath, JSON.stringify(status));
@@ -1084,6 +1370,7 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 		delegationEnabled: Boolean(options.delegation),
 		observeEnabled: Boolean(observeTransport),
 		memoryEnabled: Boolean(memoryTransport),
+		collectEnabled: Boolean(collectTransport),
 		// Authority-only: present ONLY when a trusted reconciler was supplied, and
 		// never reachable through installInto() (see PilotReconciliationAuthority).
 		...(reconciliation ? { reconciliation } : {}),

@@ -10,6 +10,21 @@ export {
 	createLocalBashOperations,
 } from "./bash.js";
 export {
+	assertCollectParams,
+	COLLECT_STATES,
+	COLLECT_TOOL_NAME,
+	COLLECT_UUID_PATTERN,
+	type CollectRecord,
+	CollectRequiresGovernanceError,
+	type CollectState,
+	type CollectToolDetails,
+	type CollectToolInput,
+	collectParameters,
+	createCollectAgentTool,
+	createCollectToolDefinition,
+	isCollectTool,
+} from "./collect.js";
+export {
 	createEditTool,
 	createEditToolDefinition,
 	type EditOperations,
@@ -66,6 +81,7 @@ import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { createDelegateToolDefinition } from "../../maat/delegate-tool.js";
 import type { ToolDefinition } from "../extensions/types.js";
 import { type BashToolOptions, createBashToolDefinition } from "./bash.js";
+import { createCollectToolDefinition } from "./collect.js";
 import { createIpythonToolDefinition, type IpythonToolOptions } from "./ipython.js";
 import { createMemoryToolDefinition } from "./memory.js";
 import { createObserveToolDefinition } from "./observe.js";
@@ -73,7 +89,7 @@ import { createReadToolDefinition, type ReadToolOptions } from "./read.js";
 
 export type Tool = AgentTool<any>;
 export type ToolDef = ToolDefinition<any, any>;
-export type ToolName = "ipython" | "bash" | "read" | "delegate" | "observe" | "memory";
+export type ToolName = "ipython" | "bash" | "read" | "delegate" | "observe" | "memory" | "collect";
 
 export interface ToolsOptions {
 	ipython?: IpythonToolOptions;
@@ -105,6 +121,15 @@ export interface ToolsOptions {
 	 * `memory.recall` under the broker's own identity.
 	 */
 	memory?: boolean;
+	/**
+	 * Include the governed delegation-RESULT collection tool (`{delegationId}`).
+	 * Only set this for sessions whose tool execution is routed through the
+	 * mandatory broker: the definition carries no ledger and no path authority
+	 * (it fails closed), so a result is collected ONLY as the broker action
+	 * `delegate.collect`, where the broker checks that the caller dispatched
+	 * that delegation.
+	 */
+	collect?: boolean;
 }
 
 export function createAllToolDefinitions(cwd: string, options?: ToolsOptions): Record<string, ToolDef> {
@@ -123,6 +148,9 @@ export function createAllToolDefinitions(cwd: string, options?: ToolsOptions): R
 	}
 	if (options?.memory === true) {
 		definitions.memory = createMemoryToolDefinition();
+	}
+	if (options?.collect === true) {
+		definitions.collect = createCollectToolDefinition();
 	}
 	return definitions;
 }

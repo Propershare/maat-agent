@@ -403,6 +403,8 @@ export interface AgentSessionConfig {
 		observe?: boolean;
 		/** True only when the trusted composition serves governed `tool.memory`. */
 		memory?: boolean;
+		/** True only when the trusted composition serves governed `tool.collect`. */
+		collect?: boolean;
 	};
 	/** When true, the session fails closed (zero tools) if governance is not installed (trusted config, not env). */
 	authoritativeGovernance?: boolean;
@@ -1210,6 +1212,7 @@ export class AgentSession {
 		delegation?: boolean;
 		observe?: boolean;
 		memory?: boolean;
+		collect?: boolean;
 	};
 	/** When true, the session fails closed if the governance composition root is absent. */
 	public authoritativeGovernance = false;
@@ -1226,6 +1229,7 @@ export class AgentSession {
 			delegation?: boolean;
 			observe?: boolean;
 			memory?: boolean;
+			collect?: boolean;
 		},
 		opts?: { authoritative?: boolean },
 	): void {
@@ -1243,6 +1247,7 @@ export class AgentSession {
 			delegation: cfg.delegation === true,
 			observe: cfg.observe === true,
 			memory: cfg.memory === true,
+			collect: cfg.collect === true,
 		};
 		if (opts?.authoritative) this.authoritativeGovernance = true;
 		this._governanceLocked = true;
@@ -1305,6 +1310,7 @@ export class AgentSession {
 				delegation: config.governanceComposition.delegation === true,
 				observe: config.governanceComposition.observe === true,
 				memory: config.governanceComposition.memory === true,
+				collect: config.governanceComposition.collect === true,
 			};
 			if (config.governanceComposition.authoritative) this.authoritativeGovernance = true;
 			this._governanceLocked = true;
@@ -9019,6 +9025,11 @@ export class AgentSession {
 						// write => `recorded`, a completed recall => `recalled`. Neither
 						// is ever `verified`: no memory call certifies an effect.
 						memory: name === "memory",
+						// The collect tool speaks the collection vocabulary: a completed
+						// collection is `collected`, a broker refusal `collect_denied` is a
+						// denial. Neither is ever `verified`: the recipient's artifact is
+						// not an external effect this caller produced.
+						collect: name === "collect",
 					}),
 				);
 			}
@@ -9120,6 +9131,12 @@ export class AgentSession {
 				// no direct handler: the broker wraps it below and performs
 				// `memory.write` / `memory.recall` under ITS OWN credential.
 				...(this._governanceService?.memory === true ? { memory: true } : {}),
+				// The `collect` definition exists ONLY in a governed session whose
+				// trusted composition resolved the broker collect transport
+				// (MAAT_COLLECT_GOVERNED opt-in). It carries no ledger and no path
+				// authority: the broker wraps it below and performs
+				// `delegate.collect` against ITS OWN delivery ledger.
+				...(this._governanceService?.collect === true ? { collect: true } : {}),
 			});
 		}
 

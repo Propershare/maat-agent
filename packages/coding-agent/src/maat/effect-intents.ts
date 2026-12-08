@@ -14,15 +14,16 @@
  * Fail-closed behaviour:
  *   - File absent, unreadable, malformed, or with no usable entries for an
  *     operation => NO intents are supplied for it. The pilot composition then
- *     has no effect contract for that operation and every consequential attempt
- *     closes `effect_unverified` (uncertainty preserved — never a certificate).
+ *     has no trusted declaration, and every consequential attempt for that
+ *     operation is REFUSED BEFORE the handler runs (`status: "refused"`, zero
+ *     external effect) — never "run first, call it uncertain afterwards".
  *   - A relative path, a non-string path, or an unusable entry is skipped with a
  *     warning; it is never "repaired" into something verifiable.
  *
  * Operator provisioning (privileged host change — NOT performed by this code):
  *   sudo install -o root -g root -m 0644 ./effect-intents.json /etc/maat/effect-intents.json
- *   Rollback: sudo rm -f /etc/maat/effect-intents.json   (effects then stay
- *   effect_unverified — the safe state).
+ *   Rollback: sudo rm -f /etc/maat/effect-intents.json   (consequential effects
+ *   are then REFUSED before execution — the safe state).
  *   Tests override the location with MAAT_EFFECT_INTENTS_FILE=<path>.
  */
 import { readFileSync } from "node:fs";
@@ -67,9 +68,7 @@ export interface LoadTrustedEffectIntentsOptions {
 }
 
 /** Resolve the file to consult: explicit → env override → operator default. */
-export function resolveEffectIntentsPath(
-	options: LoadTrustedEffectIntentsOptions = {},
-): string {
+export function resolveEffectIntentsPath(options: LoadTrustedEffectIntentsOptions = {}): string {
 	const explicit = options.path?.trim();
 	if (explicit) return explicit;
 	const env = options.env ?? process.env;
@@ -151,11 +150,9 @@ function parseOwner(raw: unknown, fallback: TrustedEffectOwner, warnings: string
 
 /**
  * Load the trusted map. NEVER throws: any failure yields an empty intent set so
- * the caller keeps the fail-closed (effect_unverified) behaviour.
+ * the caller keeps the fail-closed (pre-execution refusal) behaviour.
  */
-export function loadTrustedEffectIntents(
-	options: LoadTrustedEffectIntentsOptions = {},
-): TrustedEffectIntentSet {
+export function loadTrustedEffectIntents(options: LoadTrustedEffectIntentsOptions = {}): TrustedEffectIntentSet {
 	const warnings: string[] = [];
 	const trustedOwner: TrustedEffectOwner = { name: DEFAULT_EFFECT_OWNER_NAME };
 	const source = resolveEffectIntentsPath(options);
@@ -167,7 +164,7 @@ export function loadTrustedEffectIntents(
 		// Absent / unreadable: no intents. This is the intended production state
 		// until an operator provisions the file.
 		warnings.push(
-			`${source}: not readable (${(error as NodeJS.ErrnoException).code ?? "error"}); no effect intents — consequential attempts stay effect_unverified`,
+			`${source}: not readable (${(error as NodeJS.ErrnoException).code ?? "error"}); no effect intents — consequential attempts are refused before execution`,
 		);
 		return { source, loaded: false, effectOwner: trustedOwner, effectIntents: {}, warnings };
 	}

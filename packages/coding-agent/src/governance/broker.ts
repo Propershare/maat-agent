@@ -31,7 +31,7 @@ export interface BrokerRequest {
  * *weaken* a success claim, never strengthen one.
  */
 export interface BrokerExecutionStatus {
-	/** effect_verified | effect_unverified | denied (pilot vocabulary). */
+	/** effect_verified | effect_unverified | denied | refused (pilot vocabulary). */
 	status: string;
 	/** Why the status holds (oracle basis / containment denial / gate). */
 	basis: string;

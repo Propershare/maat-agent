@@ -272,6 +272,9 @@ class Ledger:
         self.path = path
         self.by_delegation = {}
         self.by_correlation = {}
+        # One collection per delegation: the first `collected` line wins, and a
+        # replay that re-reads the SAME bytes appends nothing (idempotent).
+        self.by_collect = {}
         self.receipted = set()
         self.aborted = set()
         self._fd = None
@@ -304,6 +307,8 @@ class Ledger:
             self.receipted.add(did)
         elif event == "aborted":
             self.aborted.add(did)
+        elif event == "collected":
+            self.by_collect.setdefault(did, rec)
 
     def _prune_recovered(self):
         """Drop any reservation later marked aborted (append-only, replayed)."""
@@ -642,40 +647,240 @@ def _iso_ms(text):
 
 
 # ───────────────────────── delegate.collect ───────────────────────────────────
+# A collection is an OBSERVATION of the recipient's artifact. The returned body
+# is capped so a hostile/huge result cannot flood the caller, and every cap hit
+# makes the state `uncertain` — a partial artifact never reads as `completed`.
+COLLECT_MAX_BODY = 256 * 1024
+COLLECT_MAX_READ = 16 * 1024 * 1024
+COLLECT_PAYLOAD_KEYS = {"delegationId", "correlationId"}
+COLLECT_STATES = ("pending", "completed", "failed", "uncertain")
+
+
+def _collect_params(payload):
+    """The governed operation sends the BARE uuid; a direct broker caller may
+    send {"delegationId","correlationId"}. Nothing else is expressible: a path,
+    actor, token, recipient or extra key is a schema violation."""
+    if isinstance(payload, str):
+        return payload.strip(), None
+    if isinstance(payload, dict):
+        extra = set(payload.keys()) - COLLECT_PAYLOAD_KEYS
+        if extra:
+            raise Denied("schema_invalid", f"unexpected keys: {sorted(extra)}")
+        did = payload.get("delegationId")
+        cid = payload.get("correlationId")
+        if not isinstance(did, str):
+            raise Denied("schema_invalid", "delegationId must be a uuid string")
+        if cid is not None and not isinstance(cid, str):
+            raise Denied("schema_invalid", "correlationId must be a string")
+        return did, cid
+    raise Denied("schema_invalid", "payload must be the delegationId")
+
+
+def _nonzero_exit(value):
+    """True when an exit-code field reports a non-zero status (str or int)."""
+    if value is None or isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return value != 0
+    if isinstance(value, str):
+        try:
+            return int(value.strip()) != 0
+        except ValueError:
+            return False
+    return False
+
+
+def _classify_result(data):
+    """Map the recipient's result artifact onto (state, basis, body, truncated).
+
+    Fail closed at every step: a file that EXISTS is not a result. `pending` is
+    the absence of a file; `completed` needs usable assistant text with no
+    error and no truncation; anything the broker cannot vouch for is
+    `uncertain`, and a reported error is `failed`.
+    """
+    if not data:
+        return "uncertain", "empty_result_file", "", False
+    truncated = len(data) > COLLECT_MAX_BODY
+    body = data[:COLLECT_MAX_BODY].decode("utf-8", "replace")
+    if truncated:
+        return "uncertain", "result_truncated", body, True
+    try:
+        doc = json.loads(body)
+    except ValueError:
+        # Plain-text artifact: the recipient wrote text and nothing says it
+        # errored. That is the normal assistant answer.
+        return "completed", "recipient_text", body, False
+    if isinstance(doc, str):
+        return ("completed", "recipient_text", doc, False) if doc.strip() else \
+               ("uncertain", "empty_assistant_text", "", False)
+    if not isinstance(doc, dict):
+        return "uncertain", "unrecognized_result_shape", body, False
+    if doc.get("timedOut") is True or doc.get("timed_out") is True:
+        return "uncertain", "recipient_timed_out", body, False
+    if doc.get("truncated") is True:
+        return "uncertain", "result_truncated", body, False
+    prompt_error = doc.get("promptError")
+    if isinstance(prompt_error, str) and prompt_error.strip():
+        return "failed", f"recipient_prompt_error: {prompt_error.strip()[:200]}", body, False
+    error = doc.get("error")
+    if isinstance(error, str) and error.strip():
+        return "failed", f"recipient_error: {error.strip()[:200]}", body, False
+    for key in ("exitCode", "EXIT_CODE"):
+        if _nonzero_exit(doc.get(key)):
+            return "failed", f"recipient_exit_code: {doc.get(key)}", body, False
+    text = doc.get("text")
+    if text is None:
+        text = doc.get("output")
+    if isinstance(text, str) and text.strip():
+        return "completed", "recipient_text", body, False
+    return "uncertain", "no_assistant_text", body, False
+
+
+def _read_result(path, recipient_uid):
+    """Read the artifact with NO symlink following. Returns its exact bytes.
+
+    A symlink, a non-regular file or a file owned by anyone but the recipient is
+    refused: the delegator can only ever collect the recipient's OWN artifact.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise Denied("collect_refused", "result is not a regular file")
+        if st.st_uid != recipient_uid:
+            raise Denied("collect_refused", "result is not owned by the recipient")
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > COLLECT_MAX_READ:
+                raise Denied("collect_refused", "result exceeds the readable bound")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
 def handle_delegate_collect(ent, caller_id, payload):
-    """Return the recipient's OWN result file for a delegation this caller had
+    """Return the recipient's OWN result artifact for a delegation this caller
     delivered. Symmetric with delivery: the delegator never touches the
-    recipient's cell; only the registered outbox path is ever opened."""
-    delegation_id = payload if isinstance(payload, str) else (payload or {}).get("delegationId")
+    recipient's cell, and the broker — not the caller — decides ownership from
+    ITS OWN durable delivery ledger and at most ONE recipient outbox path.
+
+    The response is a `kind: "delegate_collect"` record with
+    `certifiesEffect: false` and a DISTINCT `state`:
+      pending   the envelope was delivered and no result file exists yet,
+      completed the recipient left usable assistant text with no error,
+      failed    the recipient reported an error / non-zero exit,
+      uncertain a result exists but is empty, truncated or timed out.
+    A repeated identical collection is idempotent: the same bytes return the
+    same `sha256` with `duplicate: true` and NO new ledger line.
+    """
+    delegation_id, correlation_id = _collect_params(payload)
     if not isinstance(delegation_id, str) or not UUID_RE.match(delegation_id):
-        raise Denied("schema_invalid", "delegationId must be a uuid")
+        raise Denied("schema_invalid", "delegationId must be a canonical lowercase uuid")
+
     delivered = _ledger().by_delegation.get(delegation_id)
-    if not delivered or delivered.get("caller") != caller_id:
+    if not delivered:
+        # Ownership: a delegation this caller never delivered has no result a
+        # caller may read, whatever id it guesses.
         raise Denied("unknown_delegation", "this caller has no delivery with that id")
+    if delivered.get("caller") != caller_id:
+        # CROSS-AGENT PROTECTION: another agent's delegation is not collectable
+        # even if its id is known (a peer token is never a delegator).
+        raise Denied("impersonation_refused",
+                     "delegation was delivered by a different caller")
+    if correlation_id is not None and delivered.get("correlationId") != correlation_id:
+        raise Denied("correlation_mismatch", "correlationId does not belong to this delegation")
+
     registry = load_registry()
-    recipient = registry["recipients"].get(delivered["recipient"])
+    recipient_agent = delivered.get("recipient")
+    recipient = registry["recipients"].get(recipient_agent)
     if not recipient:
         raise Denied("unknown_recipient", "recipient vanished from the registry")
-    outbox = os.path.realpath(os.path.join(os.path.dirname(recipient["inboxDir"]), "outbox"))
-    if os.path.dirname(outbox) != os.path.dirname(recipient["inboxDir"]):
+    # The delegation's recipient identity must be the registered one, and the
+    # recorded delivery must sit in THAT recipient's inbox: a ledger entry can
+    # never be re-pointed at another cell.
+    inbox_dir = recipient["inboxDir"]
+    recorded_path = delivered.get("path") or ""
+    if not recorded_path or os.path.dirname(recorded_path) != inbox_dir:
+        raise Denied("recipient_mismatch", "recorded delivery is not in the recipient's inbox")
+    cell_dir = os.path.dirname(inbox_dir)
+    outbox = os.path.realpath(os.path.join(cell_dir, "outbox"))
+    if os.path.dirname(outbox) != cell_dir:
         raise Denied("path_not_authorized", "outbox escaped the recipient cell")
-    path = os.path.join(outbox, f"deleg-{delegation_id}.result")
+    uid, _gid = recipient_owner(recipient_agent, recipient)
+
+    result_path = os.path.join(outbox, f"deleg-{delegation_id}.result")
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    record = {
+        "delegationId": delegation_id,
+        "kind": "delegate_collect",
+        "certifiesEffect": False,
+        "recipient": recipient_agent,
+        "recipientActorId": recipient["actorId"],
+        "caller": caller_id,
+        "correlationId": delivered.get("correlationId"),
+        "collectedAt": now,
+        "source": "recipient_outbox",
+    }
+
     try:
-        with open(path, "rb") as f:
-            data = f.read()
+        data = _read_result(result_path, uid)
     except FileNotFoundError:
-        return {"delegationId": delegation_id, "present": False, "path": path}
+        # Delivered, but the recipient has not answered (or wrote nothing yet).
+        # This is NEVER success and never a retry signal.
+        record.update({"state": "pending", "basis": "envelope_delivered_no_result",
+                       "bytes": 0, "truncated": False, "duplicate": False})
+        log({"event": "collect", "caller": caller_id, "delegationId": delegation_id,
+             "recipient": recipient_agent, "state": "pending"})
+        return {"collect": record}
+    except Denied:
+        raise
     except OSError as e:
         raise Denied("collect_failed", f"{e.__class__.__name__}")
-    uid, _gid = recipient_owner(delivered["recipient"], recipient)
-    st = os.stat(path, follow_symlinks=False)
-    if not stat.S_ISREG(st.st_mode) or st.st_uid != uid:
-        raise Denied("collect_refused", "result is not a regular file owned by the recipient")
-    log({"event": "allow", "caller": caller_id, "action": "delegate.collect",
-         "delegationId": delegation_id, "bytes": len(data)})
-    return {"delegationId": delegation_id, "present": True, "path": path,
-            "sha256": sha256_bytes(data), "bytes": len(data),
-            "body": data.decode("utf-8", "replace")}
+
+    state, basis, body, truncated = _classify_result(data)
+    if state not in COLLECT_STATES:
+        # Unreachable by construction; kept so a classification bug can never
+        # surface as a success.
+        state, basis = "uncertain", "unclassified_result"
+    sha = sha256_bytes(data)
+    record.update({
+        "state": state,
+        "basis": basis,
+        "sha256": sha,
+        "bytes": len(data),
+        "truncated": truncated,
+        "body": body,
+    })
+
+    # Idempotency: re-reading the SAME bytes for the SAME delegation returns the
+    # same record (duplicate: true) and appends nothing — collection has no
+    # effect to re-apply, and the ledger must not grow on a replayed call.
+    prior = _ledger().by_collect.get(delegation_id)
+    duplicate = bool(prior) and prior.get("sha256") == sha and prior.get("state") == state
+    record["duplicate"] = duplicate
+    if not duplicate:
+        _ledger().append({
+            "event": "collected",
+            "delegationId": delegation_id,
+            "correlationId": delivered.get("correlationId"),
+            "recipient": recipient_agent,
+            "caller": caller_id,
+            "state": state,
+            "sha256": sha,
+            "bytes": len(data),
+            "collectedAt": now,
+        })
+    log({"event": "collect", "caller": caller_id, "delegationId": delegation_id,
+         "recipient": recipient_agent, "state": state, "sha256": sha,
+         "bytes": len(data), "duplicate": duplicate})
+    return {"collect": record}
 
 
 # ───────────────────────── observe.exec (governed observation) ───────────────

@@ -22,8 +22,11 @@
  *       path (the Stage 2B request-intent record is written for every governed
  *       call, exactly as for the non-consequential `read`, and carries no
  *       effect claim)
- *   (e) bash effect semantics are unchanged: an undeclared effect still closes
- *       effect_unverified (uncertainty), never verified
+ *   (e) an undeclared consequential effect (bash with no trusted declaration in
+ *       this rig) is REFUSED before execution by the pre-execution
+ *       authorization gate: `status: "refused"`, phase
+ *       `pre_execution_refusal`, zero external effect — never verified, and no
+ *       Stage 2C attempt/outcome (the old fail-open closed effect_unverified)
  *   (f) the untrusted-data fence cannot be bypassed by content that embeds the
  *       fence markers
  */
@@ -507,17 +510,27 @@ describe("Option B — broker-mediated governed observation", () => {
 		expect(source).not.toContain("eval(");
 	});
 
-	it("(e) bash effect semantics are unchanged: an undeclared effect stays unverified", async () => {
+	it("(e) an undeclared effect is REFUSED before execution: no effect, no attempt, status refused", async () => {
 		const outcome = await runTool(bashTool, { command: "true" });
+		// The pre-execution authorization gate refuses: this rig wires NO trusted
+		// effect declaration for bash, so nothing is released.
 		expect(outcome.threw).toBe(true);
-		expect(outcome.status).toBe("uncertainty");
-		expect(outcome.message).toContain("effect_unverified");
+		expect(outcome.status).toBe("denial");
+		expect(outcome.message).toContain("refused:pre_execution_authorization_gate:no_trusted_declaration");
 		expect(outcome.message).not.toContain("observed");
-		// The executed bash attempt IS recorded in the Stage 2C status export, and
-		// it is not an observation and not verified.
+		// The refusal is exported with the new vocabulary, NOT effect_unverified.
+		const refusal = comp.lastStatus;
+		expect(refusal?.status).toBe("refused");
+		expect(refusal?.status).not.toBe("effect_unverified");
+		expect(refusal?.phase).toBe("pre_execution_refusal");
+		expect(refusal?.modelTextCertified).toBe(false);
+		expect(refusal?.authorization).toBeUndefined();
+		// ZERO effects: no Stage 2C attempt/outcome, and no effect was verified.
+		expect(eoj().filter((line) => line.toolName === "bash")).toEqual([]);
 		const bashLines = statusLog().filter((line) => line.toolName === "bash");
-		expect(bashLines.length).toBeGreaterThan(0);
-		expect(bashLines.at(-1)?.status).toBe("effect_unverified");
+		expect(bashLines).toHaveLength(1);
+		expect(bashLines[0]?.status).toBe("refused");
+		expect(bashLines[0]?.phase).toBe("pre_execution_refusal");
 		expect(statusLog().every((line) => line.status !== "effect_verified")).toBe(true);
 	});
 

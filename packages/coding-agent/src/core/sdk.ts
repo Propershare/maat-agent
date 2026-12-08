@@ -361,6 +361,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				delegation?: boolean;
 				observe?: boolean;
 				memory?: boolean;
+				collect?: boolean;
 		  }
 		| undefined;
 	let governanceInitError: string | undefined;
@@ -377,9 +378,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// MAAT_EFFECT_INTENTS_FILE for tests) and the owner commitment from the contained
 			// principal `maat-agent`. Nothing the model emits — text, tool params, env, session
 			// state — can declare an effect. Absent/unreadable/malformed file => NO intents =>
-			// every consequential attempt closes effect_unverified (uncertainty preserved,
-			// never certified). See src/maat/effect-intents.ts for the operator provisioning
-			// (root-owned file) and rollback (`sudo rm /etc/maat/effect-intents.json`).
+			// every consequential attempt is REFUSED before any release claim or handler
+			// invocation (zero external effect, `status: "refused"`), never run-then-hope.
+			// See src/maat/effect-intents.ts for the operator provisioning (root-owned file)
+			// and rollback (`sudo rm /etc/maat/effect-intents.json`).
 			const trustedEffects = loadTrustedEffectIntents();
 			const { loadTrustedDelegation } = await import("../maat/delegation-config.js");
 			const trustedDelegation = loadTrustedDelegation();
@@ -391,6 +393,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				containedRunner: process.env.MAAT_CONTAINED_RUNNER,
 				effectOwner: trustedEffects.effectOwner,
 				...(trustedEffects.loaded ? { effectIntents: trustedEffects.effectIntents } : {}),
+				// Provenance recorded in the durable pre-execution authorization line so
+				// an auditor can name WHICH authority released an effect.
+				...(trustedEffects.source ? { effectIntentSource: trustedEffects.source } : {}),
 				...(trustedDelegation.loaded && trustedDelegation.caller
 					? { delegation: { caller: trustedDelegation.caller, recipients: trustedDelegation.recipients } }
 					: {}),
@@ -408,6 +413,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				// Governed memory exists ONLY when the trusted composition
 				// registered the broker memory transport for this agent.
 				memory: pilot.memoryEnabled,
+				// Governed delegation-result collection exists ONLY when the trusted
+				// composition resolved the broker collect transport (MAAT_COLLECT_GOVERNED).
+				collect: pilot.collectEnabled,
 			};
 			// Pilot exposes only the implemented governed execution + observation tools
 			// (bash, read). IPython stays in source but is not advertised to the
@@ -421,6 +429,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				...(pilot.delegationEnabled ? ["delegate"] : []),
 				...(pilot.observeEnabled ? ["observe"] : []),
 				...(pilot.memoryEnabled ? ["memory"] : []),
+				...(pilot.collectEnabled ? ["collect"] : []),
 			];
 			if (pilot.observeEnabled) {
 				const allowed = new Set(allowedToolNames ?? initialActiveToolNames);
@@ -435,6 +444,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			if (pilot.delegationEnabled) {
 				const allowed = new Set(allowedToolNames ?? initialActiveToolNames);
 				allowed.add("delegate");
+				allowedToolNames = [...allowed];
+			}
+			if (pilot.collectEnabled) {
+				const allowed = new Set(allowedToolNames ?? initialActiveToolNames);
+				allowed.add("collect");
 				allowedToolNames = [...allowed];
 			}
 		} catch (error) {
