@@ -42,6 +42,7 @@ import {
 	type ReconciliationFinding,
 } from "../governance/action-reservation-journal.js";
 import { type BrokerRequest, type BrokerResult, SideEffectBroker } from "../governance/broker.js";
+import { classifyHandlerFailure, EffectFailureError, inspectHandlerResult } from "../governance/effect-failure.js";
 import { FileExecutionIntentJournal } from "../governance/execution-intent-journal.js";
 import { type EojRecord, ExecutionOutcomeJournal } from "../governance/execution-outcome-journal.js";
 import { hasSecretMaterial, type SecretMaterial } from "../governance/identity-credential.js";
@@ -72,8 +73,10 @@ import {
 } from "./delegation.js";
 import { type BrokerClient, GovernedActionService } from "./governed-actions.js";
 import {
+	captureFilesystemPreState,
 	describePilotConsequence,
 	type PilotEffectIntent,
+	type PilotEffectPreState,
 	sha256Text,
 	verifyPilotEffect,
 } from "./pilot-effect-verification.js";
@@ -1547,17 +1550,23 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 			recordedAt: new Date().toISOString(),
 			modelTextCertified: false as const,
 		};
-		// 1. Success exists ONLY as an EOJ attempt_succeeded record (the layer only
-		//    writes it after the independent oracle verified the consequence).
-		if (stage.ok && kinds.has("attempt_succeeded")) {
-			return { ...base, status: "effect_verified", basis: "independent_oracle" };
-		}
-		// 2. No attempt_started => the pre-execution gate refused: a real denial
+		// A handler FAILURE, captured before the broker reduced it to text, or a
+		// broker result that is ITSELF a failure value (`ok:false`) is never
+		// completion. It is classified ONCE here and answered BEFORE any success
+		// check, so a refusal can never be read as an executed effect.
+		const failure =
+			context.handlerError !== undefined
+				? classifyHandlerFailure(context.handlerError)
+				: context.brokerResult?.ok === false
+					? (inspectHandlerResult(context.brokerResult) ??
+						new EffectFailureError("failed", context.brokerResult.reason ?? "handler reported failure"))
+					: undefined;
+		// 1. No attempt_started => the pre-execution gate refused: a real denial
 		//    (reservation fence, lease, or unconfirmed durable ack), zero effect.
 		if (!kinds.has("attempt_started")) {
 			return { ...base, status: "denied", basis: `stage2c_gate:${stage.reason}` };
 		}
-		// 3. The Stage 2B release was refused: no effect can have been invoked.
+		// 2. The Stage 2B release was refused: no effect can have been invoked.
 		if (!context.releaseClaimed) {
 			return {
 				...base,
@@ -1565,7 +1574,7 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 				basis: `stage2b_release:${context.brokerResult?.reason ?? stage.reason}`,
 			};
 		}
-		// 4. The handler never ran (release claimed, invocation failed before user
+		// 3. The handler never ran (release claimed, invocation failed before user
 		//    code). No effect is possible; the contained plane or the broker refused.
 		if (!context.handlerRan) {
 			return {
@@ -1574,27 +1583,47 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 				basis: `handler_not_invoked:${context.brokerResult?.reason ?? stage.reason}`,
 			};
 		}
-		// 4b. The handler RAN and failed. A governed write names its own stage, and
-		//     that stage — never the failure text — decides the honest answer:
+		// 4. The handler RAN and failed. Failure BEATS success: a governed write
+		//    names its own stage, and that stage — never the failure text — decides
+		//    the honest answer:
 		//       authorize         -> nothing was placed: a DENIAL, zero effect.
 		//       local_write       -> bytes may be on disk but unproven: uncertainty.
 		//       settlement        -> the single use was not burned: uncertainty.
 		//       artifact          -> the artifact did not re-observe: uncertainty.
-		//     None of these is ever a completed write, and none is a success.
-		if (context.handlerError instanceof GovernedWriteFileError) {
-			const failure = context.handlerError;
+		//    Anything else is honest uncertainty: never a completed write, never a
+		//    success claim (and in particular never inferred from a stale artifact).
+		if (failure) {
 			if (failure.stage === "authorize") {
-				return { ...base, status: "denied", basis: `authorize_refused:${failure.code}` };
+				return { ...base, status: "denied", basis: `authorize_refused:${failure.code ?? "authorize_refused"}` };
 			}
 			if (failure.stage === "local_write") {
-				return { ...base, status: "effect_unverified", basis: `local_write_failed:${failure.code}` };
+				return { ...base, status: "effect_unverified", basis: `local_write_failed:${failure.code ?? "local_write_failed"}` };
 			}
 			if (failure.stage === "settlement") {
 				return { ...base, status: "effect_unverified", basis: "settlement_mismatch" };
 			}
-			return { ...base, status: "effect_unverified", basis: "artifact_mismatch" };
+			if (failure.stage === "artifact") {
+				return { ...base, status: "effect_unverified", basis: "artifact_mismatch" };
+			}
+			// The contained plane refused the operation AND the independent oracle
+			// positively observed the intended path does not exist: containment
+			// denied the effect. The durable EOJ record stays uncertain (no denial
+			// kind exists after an ack) — the status only names the confirmed denial.
+			const absent = context.oracle?.observed?.exists === false;
+			if (absent && looksLikeContainmentDenial(context.brokerResult?.reason)) {
+				return { ...base, status: "denied", basis: "containment_denied_no_effect" };
+			}
+			if (failure.kind === "denied" || failure.kind === "refused") {
+				return { ...base, status: "denied", basis: `handler_refused:${failure.code ?? failure.kind}` };
+			}
+			return { ...base, status: "effect_unverified", basis: `handler_failed:${failure.code ?? "impure_exception"}` };
 		}
-		// 5. The contained plane refused the operation AND the independent oracle
+		// 5. Success exists ONLY as an EOJ attempt_succeeded record (the layer only
+		//    writes it after the independent oracle verified the consequence).
+		if (stage.ok && kinds.has("attempt_succeeded")) {
+			return { ...base, status: "effect_verified", basis: "independent_oracle" };
+		}
+		// 6. The contained plane refused the operation AND the independent oracle
 		//    positively observed the intended path does not exist: containment
 		//    denied the effect. The durable EOJ record stays uncertain (no denial
 		//    kind exists after an ack) — the status only names the confirmed denial.
@@ -1602,12 +1631,16 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 		if (absent && looksLikeContainmentDenial(context.brokerResult?.reason)) {
 			return { ...base, status: "denied", basis: "containment_denied_no_effect" };
 		}
-		// 6. Everything else: the intended consequence was NOT established. Preserve
-		//    uncertainty; never certify success, never auto-retry.
+		// 7. Everything else: the intended consequence was NOT established. Preserve
+		//    uncertainty; never certify success, never auto-retry. An UNCERTAIN oracle
+		//    verdict keeps its causal code (e.g. `timestamps_precede_capture`,
+		//    `unbound_observation`) so the fence names WHY it could not be attributed.
 		const basis = context.oracle
 			? context.oracle.verified
 				? "oracle_verified_but_outcome_not_committed"
-				: "independent_oracle_negative"
+				: context.oracle.outcome === "uncertain"
+					? `independent_oracle_uncertain:${context.oracle.code ?? "unclassified"}`
+					: "independent_oracle_negative"
 			: "no_verification_supplied";
 		return { ...base, status: "effect_unverified", basis };
 	};
@@ -1711,12 +1744,28 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 			};
 			appendStatusLine(statusLogPath, JSON.stringify(authorizationLine));
 
+			const attemptId = `attempt:${request.binding.actionId}:${randomBytes(6).toString("hex")}`;
+			// CAUSAL BASELINE: captured BEFORE the attempt is released and bound to
+			// THIS attempt/action, so verification can only ever credit a change this
+			// attempt made. A path that already matched and did not change is a
+			// `preexisting_artifact` (unverified), never a verified effect. Read-only:
+			// nothing here creates, repairs, or touches the target.
+			const preState: PilotEffectPreState = captureFilesystemPreState(effectIntent, {
+				attemptId,
+				actionId: request.actionId,
+			});
 			const contract: EffectEvidenceContract = {
 				intendedConsequence,
-				verify: () => verifyPilotEffect(effectIntent, ownerDefaults),
+				// The verify closure carries the SAME attempt binding (and the baseline)
+				// the layer will judge, so the exported facts and the layer's verdict
+				// describe one attempt — never a sibling's pre-state.
+				verify: () =>
+					verifyPilotEffect(effectIntent, ownerDefaults, {
+						preState,
+						attemptId,
+						actionId: request.actionId,
+					}),
 			};
-
-			const attemptId = `attempt:${request.binding.actionId}:${randomBytes(6).toString("hex")}`;
 			const descriptor: Stage2CExecuteDescriptor = {
 				binding: request.binding,
 				effectClass: "impure",
@@ -1789,6 +1838,19 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 					// layer records a failure/uncertain pair instead of claiming the
 					// handler was invoked.
 					throw new Error(`stage2b_release_denied: ${result.reason}`);
+				}
+				// A non-ok broker result is a FAILURE VALUE, never completion. Convert
+				// it into a TYPED failure (keeping the governed write's stage/code when
+				// the handler's own error was captured) so the layer can never read it
+				// as `effect_invoked` and commit `attempt_succeeded` on a stale artifact.
+				if (!result.ok) {
+					throw handlerError !== undefined
+						? classifyHandlerFailure(handlerError)
+						: (inspectHandlerResult(result) ??
+							new EffectFailureError(
+								result.denied === true ? "denied" : "failed",
+								result.reason ?? "broker reported failure",
+							));
 				}
 				return result;
 			});

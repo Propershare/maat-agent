@@ -98,6 +98,10 @@ export interface EvidenceInput {
 	 *   - effect_invoked    : handler returned/completed (NOT external success)
 	 *   - effect_verified   : an INDEPENDENT oracle observed the intended consequence
 	 *   - effect_unverified : handler completed but the external effect was NOT verified
+	 *   - effect_uncertain  : the effect MAY have happened but causation was not
+	 *                         established for THIS attempt (pre-existing artifact,
+	 *                         unbound observation, timestamps that do not follow the
+	 *                         attempt). An explicit third state — never success.
 	 *   - denied/failed/executed : legacy (old receipts keep verifying)
 	 */
 	outcome:
@@ -107,7 +111,8 @@ export interface EvidenceInput {
 		| "failed"
 		| "effect_invoked"
 		| "effect_verified"
-		| "effect_unverified";
+		| "effect_unverified"
+		| "effect_uncertain";
 	reason: string;
 	/**
 	 * Verification basis for an effect receipt (GE-12 remediation): how the

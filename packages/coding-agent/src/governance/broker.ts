@@ -3,6 +3,7 @@ import type {
 	ReleaseClaimExpectation,
 	ReleaseClaimResult,
 } from "./execution-intent-journal.js";
+import { type EffectFailureFacts, classifyHandlerFailure, inspectHandlerResult } from "./effect-failure.js";
 import type { GuardWireDecision } from "./index.js";
 import { type ActionBinding, type ReplayStore, type SecurityConfig, validateActionSecurity } from "./security.js";
 
@@ -53,6 +54,15 @@ export interface BrokerResult {
 	result?: unknown;
 	/** Set only by a composition root that governs this operation through Stage 2C. */
 	executionStatus?: BrokerExecutionStatus;
+	/**
+	 * Typed handler failure (refusal causality correction). Present if and only
+	 * if the released operation reported failure — by throwing OR by resolving a
+	 * failure value. `executed` is always false when this is set, and `denied`
+	 * is true only for a pre-effect refusal (`kind: "denied" | "refused"`).
+	 */
+	failure?: EffectFailureFacts;
+	/** true when the failure is a refusal/denial of the operation, not a partial effect. */
+	refused?: boolean;
 }
 
 /**
@@ -177,13 +187,35 @@ export class SideEffectBroker {
 		}
 		try {
 			const result = await operation();
+			// REFUSAL CAUSALITY (KNOWN-ISSUES KI-1): a handler that signals failure
+			// by RETURNING `{ok:false, ...}` never executed. Reading that value as a
+			// successful release made a refusal structurally identical to success;
+			// the failure is now typed and carried on the result (never `executed`).
+			const returnedFailure = inspectHandlerResult(result);
+			if (returnedFailure) {
+				return {
+					ok: false,
+					denied: returnedFailure.kind !== "failed",
+					executed: false,
+					refused: returnedFailure.refused,
+					reason: returnedFailure.message,
+					result,
+					failure: returnedFailure.facts,
+				};
+			}
 			return { ok: true, denied: false, executed: true, reason: "executed once", result };
 		} catch (error) {
+			// A THROWN handler failure keeps its kind (denied/refused/failed) instead
+			// of being reduced to an untyped string: the caller can no longer mistake
+			// a refusal for completion, and a refusal is marked denied at its source.
+			const failure = classifyHandlerFailure(error);
 			return {
 				ok: false,
-				denied: false,
+				denied: failure.kind !== "failed",
 				executed: false,
-				reason: error instanceof Error ? error.message : String(error),
+				refused: failure.refused,
+				reason: failure.message,
+				failure: failure.facts,
 			};
 		}
 	}

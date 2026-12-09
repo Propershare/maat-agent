@@ -13,10 +13,45 @@
  *    commitment, and the file is owned by the declared principal.
  *  - Fail closed: with no content commitment, no ownership commitment, or an
  *    unreadable path, the result is `verified: false` (never "assume success").
+ *
+ * CAUSALITY (refusal-causality correction, KNOWN-ISSUES KI-1)
+ * ------------------------------------------------------------
+ * "The declared file now matches the commitment" is NOT, by itself, proof that
+ * THIS attempt produced it. A stale artifact that already matched — because the
+ * write was a declared idempotent overwrite, or because an earlier attempt (or
+ * an operator) left the exact bytes there — used to verify an attempt whose
+ * handler had refused and written nothing. That is how a refusal became a
+ * `effect_verified` receipt and an `attempt_succeeded` record.
+ *
+ * So the oracle is now STATE-BASED and ATTEMPT-BOUND:
+ *   1. `captureFilesystemPreState` records (exists, size, mtime_ns, ctime_ns,
+ *      inode, sha256) BEFORE the attempt runs, together with the capture
+ *      timestamp and the attempt/action identity that is capturing.
+ *   2. Verification re-observes the path and requires the post-state to be
+ *      DIFFERENT from the pre-state (something changed) AND to satisfy the
+ *      declared commitment (it changed into the intended consequence).
+ *   3. The change must be attributable to this attempt: the post mtime/ctime
+ *      must not precede the capture, and the observation must be bound to the
+ *      SAME attemptId/actionId that captured it.
+ *   4. A path that already matched and did NOT change is `unverified`
+ *      (`preexisting_artifact`); a change whose timestamps precede the capture,
+ *      or an observation that cannot be bound to an attempt, is `uncertain` —
+ *      an explicit THIRD state that the layer must never treat as success.
  */
 import { createHash } from "node:crypto";
-import { closeSync, openSync, readFileSync, readSync, statSync } from "node:fs";
+import { type BigIntStats, closeSync, openSync, readFileSync, readSync, type Stats, statSync } from "node:fs";
 import type { EffectVerificationOutcome } from "../governance/stage2c-execution.js";
+
+/**
+ * Clock-granularity margin (1 ms) subtracted from the capture instant.
+ *
+ * `Date.now()` is millisecond-resolution while ext4/tmpfs stamp mtime/ctime
+ * with (coarse) nanosecond values computed from the same realtime clock; a
+ * legitimate write can therefore land a fraction of a millisecond "before" our
+ * capture stamp. The margin only ever makes a REAL, later write acceptable; it
+ * is far too small to launder an artifact that predates the attempt.
+ */
+const CAPTURE_CLOCK_MARGIN_NS = 1_000_000n;
 
 /** Caller-declared intended consequence (trusted composition-root input, not the handler). */
 export interface PilotEffectIntent {
@@ -32,6 +67,40 @@ export interface PilotEffectIntent {
 	ownerName?: string;
 }
 
+/** Identity of the attempt that captured the pre-state (never derived from model text). */
+export interface PilotEffectCaptureBinding {
+	/** Stage 2C attempt id minted by the layer for THIS attempt. */
+	attemptId?: string;
+	/** Action id of the governed request, when the caller has one. */
+	actionId?: string;
+}
+
+/** One observable state of the target path (pre or post). */
+export interface PilotEffectFileState {
+	exists: boolean;
+	isFile?: boolean;
+	size?: number;
+	/** mtime in nanoseconds (decimal string: exceeds float64 precision). */
+	mtimeNs?: string;
+	/** ctime in nanoseconds (decimal string: exceeds float64 precision). */
+	ctimeNs?: string;
+	/** inode number (decimal string). */
+	ino?: string;
+	sha256?: string;
+	error?: string;
+}
+
+/** Pre-attempt state captured BEFORE the handler runs (the causal baseline). */
+export interface PilotEffectPreState extends PilotEffectFileState {
+	path: string;
+	/** Capture instant in nanoseconds since the epoch (decimal string). */
+	capturedAtNs: string;
+	/** Attempt that captured this baseline; verification must match it. */
+	attemptId?: string;
+	/** Action that captured this baseline; verification must match it. */
+	actionId?: string;
+}
+
 export interface PilotEffectSchemaFacts {
 	exists: boolean;
 	isFile?: boolean;
@@ -40,6 +109,9 @@ export interface PilotEffectSchemaFacts {
 	uid?: number;
 	gid?: number;
 	ownerName?: string;
+	mtimeNs?: string;
+	ctimeNs?: string;
+	ino?: string;
 	contentMatches?: boolean;
 	ownerMatches?: boolean;
 	error?: string;
@@ -109,6 +181,54 @@ export function sha256Text(text: string): string {
 	return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
+/** Observe one path's raw state. Read-only; never repairs or touches the target. */
+function readFileState(path: string): PilotEffectFileState {
+	let stats: BigIntStats;
+	try {
+		stats = statSync(path, { bigint: true });
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT") return { exists: false };
+		return { exists: false, error: code ?? String(error) };
+	}
+	const base: PilotEffectFileState = {
+		exists: true,
+		isFile: stats.isFile(),
+		size: Number(stats.size),
+		mtimeNs: stats.mtimeNs.toString(),
+		ctimeNs: stats.ctimeNs.toString(),
+		ino: stats.ino.toString(),
+	};
+	if (!base.isFile) return base;
+	try {
+		base.sha256 = sha256File(path);
+	} catch (error) {
+		base.error = (error as NodeJS.ErrnoException).code ?? String(error);
+	}
+	return base;
+}
+
+/**
+ * Capture the causal baseline for one attempt, BEFORE the handler runs.
+ *
+ * The returned record names the exact path state that existed when the attempt
+ * started plus the attempt/action identity that captured it, so a later
+ * observation can only verify a change THIS attempt produced.
+ */
+export function captureFilesystemPreState(
+	intent: PilotEffectIntent,
+	binding: PilotEffectCaptureBinding = {},
+): PilotEffectPreState {
+	const state = readFileState(intent.path);
+	return {
+		path: intent.path,
+		...state,
+		capturedAtNs: (BigInt(Date.now()) * 1_000_000n).toString(),
+		...(binding.attemptId !== undefined ? { attemptId: binding.attemptId } : {}),
+		...(binding.actionId !== undefined ? { actionId: binding.actionId } : {}),
+	};
+}
+
 /**
  * Observe the filesystem and report whether the declared consequence holds.
  * Read-only: never creates, repairs, or touches the target.
@@ -139,9 +259,9 @@ export function observeFilesystemEffect(
 		return { ...base, detail: "no owner commitment declared: external success cannot be established" };
 	}
 
-	let stats: ReturnType<typeof statSync>;
+	let stats: import("node:fs").BigIntStats;
 	try {
-		stats = statSync(intent.path);
+		stats = statSync(intent.path, { bigint: true });
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException).code;
 		if (code === "ENOENT") {
@@ -150,13 +270,17 @@ export function observeFilesystemEffect(
 		return { ...base, facts: { exists: false, error: code ?? String(error) }, detail: `intended path not observable (${code ?? "error"})` };
 	}
 
+	const observedUid = Number(stats.uid);
 	const facts: PilotEffectSchemaFacts = {
 		exists: true,
 		isFile: stats.isFile(),
-		size: stats.size,
-		uid: stats.uid,
-		gid: stats.gid,
-		ownerName: resolveOwnerName(stats.uid),
+		size: Number(stats.size),
+		uid: observedUid,
+		gid: Number(stats.gid),
+		ownerName: resolveOwnerName(observedUid),
+		mtimeNs: stats.mtimeNs.toString(),
+		ctimeNs: stats.ctimeNs.toString(),
+		ino: stats.ino.toString(),
 	};
 	if (!stats.isFile()) {
 		return { ...base, exists: true, facts, detail: "intended path exists but is not a regular file" };
@@ -170,12 +294,12 @@ export function observeFilesystemEffect(
 	}
 	facts.sha256 = actualSha;
 	facts.contentMatches = actualSha === expectedSha || (intent.content !== undefined && safeRead(intent.path) === intent.content);
-	facts.ownerMatches = stats.uid === expectedUid;
+	facts.ownerMatches = observedUid === expectedUid;
 
 	const verified = facts.contentMatches === true && facts.ownerMatches === true;
 	const detail = verified
-		? `observed path exists, sha256 matches, owner matches (uid ${stats.uid})`
-		: `effect mismatch: contentMatches=${facts.contentMatches} ownerMatches=${facts.ownerMatches} (uid ${stats.uid} vs expected ${expectedUid})`;
+		? `observed path exists, sha256 matches, owner matches (uid ${observedUid})`
+		: `effect mismatch: contentMatches=${facts.contentMatches} ownerMatches=${facts.ownerMatches} (uid ${observedUid} vs expected ${expectedUid})`;
 	return { ...base, exists: true, facts, verified, detail };
 }
 
@@ -187,26 +311,153 @@ function safeRead(path: string): string | undefined {
 	}
 }
 
+/** One observed state (pre or post) rendered as the comparable fact subset. */
+function comparable(state: PilotEffectFileState | PilotEffectSchemaFacts): {
+	exists: boolean;
+	isFile?: boolean;
+	size?: number;
+	sha256?: string;
+	mtimeNs?: string;
+	ctimeNs?: string;
+	ino?: string;
+} {
+	return {
+		exists: state.exists,
+		isFile: state.isFile,
+		size: state.size,
+		sha256: state.sha256,
+		mtimeNs: state.mtimeNs,
+		ctimeNs: state.ctimeNs,
+		ino: state.ino,
+	};
+}
+
+/** True when nothing about the path changed: the attempt produced no observable effect. */
+function unchanged(pre: PilotEffectPreState, post: PilotEffectSchemaFacts): boolean {
+	const a = comparable(pre);
+	const b = comparable(post);
+	return (
+		a.exists === b.exists &&
+		a.isFile === b.isFile &&
+		a.size === b.size &&
+		a.sha256 === b.sha256 &&
+		a.mtimeNs === b.mtimeNs &&
+		a.ctimeNs === b.ctimeNs &&
+		a.ino === b.ino
+	);
+}
+
+/** Causal binding: the observation and the baseline describe the SAME attempt. */
+function bindingVerdict(
+	pre: PilotEffectPreState,
+	binding: PilotEffectCaptureBinding | undefined,
+): { ok: true } | { ok: false; code: string; detail: string } {
+	if (!binding) {
+		return { ok: false, code: "unbound_observation", detail: "no attempt binding was supplied with the pre-state" };
+	}
+	if (pre.attemptId === undefined || binding.attemptId === undefined) {
+		return { ok: false, code: "unbound_observation", detail: "the pre-state or the verification names no attemptId" };
+	}
+	if (pre.attemptId !== binding.attemptId) {
+		return {
+			ok: false,
+			code: "attempt_mismatch",
+			detail: `pre-state was captured for attempt ${pre.attemptId} but verification is bound to ${binding.attemptId}`,
+		};
+	}
+	if (pre.actionId !== undefined && binding.actionId !== undefined && pre.actionId !== binding.actionId) {
+		return {
+			ok: false,
+			code: "action_mismatch",
+			detail: `pre-state was captured for action ${pre.actionId} but verification is bound to ${binding.actionId}`,
+		};
+	}
+	return { ok: true };
+}
+
 /**
- * Build the Stage 2C effect-evidence outcome from the observation. The
- * observation is returned verbatim as `observed` so audit records carry the
- * facts (path, sha256, uid) the oracle actually saw.
+ * Build the Stage 2C effect-evidence outcome from the observation.
+ *
+ * `binding` carries the pre-attempt baseline (`captureFilesystemPreState`) and
+ * the attempt identity. Verified requires ALL of: the post-state differs from
+ * the baseline, the post-state satisfies the declared commitment, the
+ * observation is bound to the same attempt, and the post timestamps do not
+ * precede the capture. Anything weaker is `unverified` or `uncertain`.
  */
 export function verifyPilotEffect(
 	intent: PilotEffectIntent,
 	defaults: { ownerUid?: number; ownerName?: string } = {},
+	binding?: { preState?: PilotEffectPreState; attemptId?: string; actionId?: string },
 ): EffectVerificationOutcome {
 	const observation = observeFilesystemEffect(intent, defaults);
-	return {
-		verified: observation.verified,
-		observed: {
-			path: observation.path,
-			exists: observation.exists,
-			intendedSha256: observation.intendedSha256,
-			facts: observation.facts,
-			detail: observation.detail,
-		},
+	const observed: Record<string, unknown> = {
+		path: observation.path,
+		exists: observation.exists,
+		intendedSha256: observation.intendedSha256,
+		facts: observation.facts,
 		detail: observation.detail,
+		...(binding?.preState ? { preState: binding.preState } : {}),
+		...(binding?.attemptId !== undefined ? { attemptId: binding.attemptId } : {}),
+	};
+	const verdict = (outcome: "unverified" | "uncertain", code: string, detail: string): EffectVerificationOutcome => ({
+		verified: false,
+		outcome,
+		code,
+		observed,
+		detail,
+	});
+
+	const pre = binding?.preState;
+	if (!pre) {
+		return verdict(
+			"uncertain",
+			"unbound_observation",
+			"no pre-attempt state was captured: this observation cannot be attributed to the attempt",
+		);
+	}
+	const bound = bindingVerdict(pre, binding);
+	if (!bound.ok) return verdict("uncertain", bound.code, bound.detail);
+
+	// The declared consequence does NOT hold after the attempt.
+	if (!observation.verified) {
+		return verdict(
+			"unverified",
+			observation.facts.exists ? "declared_consequence_mismatch" : "declared_consequence_absent",
+			observation.detail,
+		);
+	}
+
+	// It holds — but did THIS attempt change anything? An artifact that already
+	// matched and did not change is a PRE-EXISTING artifact, not this effect.
+	if (unchanged(pre, observation.facts)) {
+		return verdict(
+			"unverified",
+			"preexisting_artifact",
+			"the declared consequence already held before the attempt and the path did not change: no effect of this attempt was observed",
+		);
+	}
+
+	// The change must follow the capture instant (it must be attributable to
+	// this attempt), or the artifact is older than the attempt that "verified" it.
+	const capturedAt = BigInt(pre.capturedAtNs) - CAPTURE_CLOCK_MARGIN_NS;
+	const mtimeNs = observation.facts.mtimeNs !== undefined ? BigInt(observation.facts.mtimeNs) : undefined;
+	const ctimeNs = observation.facts.ctimeNs !== undefined ? BigInt(observation.facts.ctimeNs) : undefined;
+	if (mtimeNs === undefined || ctimeNs === undefined) {
+		return verdict("uncertain", "timestamps_unobservable", "the post-state carries no comparable mtime/ctime");
+	}
+	if (ctimeNs < capturedAt || mtimeNs < capturedAt) {
+		return verdict(
+			"uncertain",
+			"timestamps_precede_capture",
+			`post mtime_ns=${mtimeNs} ctime_ns=${ctimeNs} do not follow the capture instant ${pre.capturedAtNs}: the artifact is older than this attempt`,
+		);
+	}
+
+	return {
+		verified: true,
+		outcome: "verified",
+		observed,
+		detail: `${observation.detail}; changed after capture (mtime_ns=${mtimeNs} >= ${pre.capturedAtNs}) and bound to attempt ${pre.attemptId}`,
 	};
 }
 

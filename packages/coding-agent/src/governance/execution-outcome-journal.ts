@@ -68,11 +68,13 @@ export const EOJ_EFFECT_CLASSES = new Set<EojEffectClass>(["pure", "impure"]);
 export type EojUncertainReason =
 	| "abandoned_lease"
 	| "impure_exception"
+	| "handler_refused"
 	| "release_unacked_timeout"
 	| "external_effect_unverified";
 export const EOJ_UNCERTAIN_REASONS = new Set<EojUncertainReason>([
 	"abandoned_lease",
 	"impure_exception",
+	"handler_refused",
 	"release_unacked_timeout",
 	"external_effect_unverified",
 ]);

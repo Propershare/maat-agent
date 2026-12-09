@@ -25,6 +25,7 @@ import {
 	type ReservationLogicalIdentity,
 } from "./action-reservation-journal.js";
 import type { EojEffectClass, ExecutionOutcomeJournal } from "./execution-outcome-journal.js";
+import { classifyHandlerFailure, inspectHandlerResult } from "./effect-failure.js";
 import type { SecretMaterial } from "./identity-credential.js";
 import type { AgentRing, EvidenceReceipt, GitMaatEvidenceLog } from "./index.js";
 import { deriveEvidenceBindingHash } from "./index.js";
@@ -65,6 +66,15 @@ export interface Stage2CExecuteDescriptor {
 export interface EffectVerificationOutcome {
 	/** true ONLY when the intended consequence is objectively observed. */
 	verified: boolean;
+	/**
+	 * Explicit three-state verdict (refusal causality correction). Absent means
+	 * legacy two-state behaviour; when present, `"verified"` is required for a
+	 * success claim and `"uncertain"` forces the attempt to close UNCERTAIN even
+	 * if `verified` was set by mistake.
+	 */
+	outcome?: "verified" | "unverified" | "uncertain";
+	/** Machine-readable reason for an unverified/uncertain verdict. */
+	code?: string;
 	/** Facts the oracle actually observed (recorded verbatim; never trusted as truth). */
 	observed?: Record<string, unknown>;
 	/** Human/system detail for audit. */
@@ -343,9 +353,19 @@ export class Stage2CGovernedExecutionLayer {
 
 			const result = await operation();
 
-			// 5b. Handler COMPLETED (returned without throwing). A return is NOT
-			// external success (GE-12 remediation). Record only the facts actually
-			// established, and resolve the five-state distinction:
+			// 5a. HANDLER RESULT IS INSPECTED (refusal causality, KNOWN-ISSUES KI-1).
+			// A handler that signals failure by RETURNING a failure object (the
+			// governed write's `{ok:false,denied:false,executed:false,reason:
+			// "authorize:overwrite_not_declared..."}`) did NOT execute. Treating
+			// that value as completion is what let a refusal become a verified
+			// execution, so it is re-raised here as a TYPED failure and follows the
+			// failure path: never `effect_invoked`, never a success claim.
+			const returnedFailure = inspectHandlerResult(result);
+			if (returnedFailure) throw returnedFailure;
+
+			// 5b. Handler COMPLETED (returned without throwing and without a failure value).
+			// A return is NOT external success (GE-12 remediation). Record only the
+			// facts actually established, and resolve the five-state distinction:
 			//   handler invoked → handler completed → observed external effect →
 			//   independently verified external success → unknown external outcome.
 			const contract = descriptor.effectVerification;
@@ -388,7 +408,11 @@ export class Stage2CGovernedExecutionLayer {
 				} catch {
 					oracle = undefined;
 				}
-				if (oracle?.verified) {
+				// A three-state oracle is authoritative when it names its verdict: a
+				// contradictory `verified:true` + `outcome:"uncertain"|"unverified"`
+				// fails closed (never a success claim).
+				const oracleUncertain = oracle?.outcome === "uncertain";
+				if (oracle?.verified === true && (oracle.outcome === undefined || oracle.outcome === "verified")) {
 					verified = true;
 					basis = "independent_oracle";
 					completionReceipt = await evidence.append({
@@ -397,6 +421,21 @@ export class Stage2CGovernedExecutionLayer {
 						outcome: "effect_verified",
 						reason: "stage2c_effect_independently_verified",
 						verification: basis,
+						...consequenceFields,
+						...pairFields,
+					});
+				} else if (oracleUncertain) {
+					// Causation could NOT be established (pre-existing artifact, unbound
+					// observation, timestamps that do not follow the attempt). The honest
+					// record is an explicit THIRD state — never success, never a clean
+					// failure claim that would imply the effect certainly did not happen.
+					basis = `oracle_uncertain:${oracle?.code ?? "unclassified"}`;
+					completionReceipt = await evidence.append({
+						...evidenceIdentity,
+						decision: "deny",
+						outcome: "effect_uncertain",
+						reason: `stage2c_effect_uncertain:${oracle?.code ?? "unclassified"}`,
+						verification: "independent_oracle_uncertain",
 						...consequenceFields,
 						...pairFields,
 					});
@@ -562,22 +601,33 @@ export class Stage2CGovernedExecutionLayer {
 		} catch (error) {
 			clearInterval(extendTimer);
 			// P6 / I-6: an impure exception => uncertainty, never closure.
-			const errorText = error instanceof Error ? error.message : String(error);
+			// Refusal causality (KI-1): a refusal keeps its own kind. It was
+			// definitively NOT invoked, so it is recorded as a refusal — but an
+			// IMPURE attempt still closes UNCERTAIN (never a success claim, never
+			// an auto-retry), exactly like any other mid-effect failure.
+			const failure = classifyHandlerFailure(error);
+			const errorText = failure.message;
+			const uncertainReason: "handler_refused" | "impure_exception" | undefined = failure.refused
+				? "handler_refused"
+				: descriptor.effectClass === "impure"
+					? "impure_exception"
+					: undefined;
 			const failed = await eoj
 				.appendAttemptFailed({
 					logicalIdentity,
 					attemptId,
 					epoch,
 					effectClass: descriptor.effectClass,
-					reasonCode: descriptor.effectClass === "impure" ? "impure_exception" : undefined,
+					reasonCode: uncertainReason,
 				})
 				.catch(() => undefined);
 			await evidence
 				.append({
 					...evidenceIdentity,
 					decision: "deny",
-					outcome: "failed",
+					outcome: failure.refused ? "denied" : "failed",
 					reason: errorText,
+					verification: failure.refused ? `handler_${failure.kind}` : "handler_failed",
 					...pairFields,
 				})
 				.catch(() => undefined);
@@ -586,7 +636,7 @@ export class Stage2CGovernedExecutionLayer {
 					logicalIdentity,
 					attemptId,
 					epoch,
-					reasonCode: "impure_exception",
+					reasonCode: uncertainReason ?? "impure_exception",
 					releaseId: descriptor.releaseId,
 					bindingReference,
 				});
@@ -602,8 +652,8 @@ export class Stage2CGovernedExecutionLayer {
 				await arj.releaseLease({ logicalIdentity, attemptId, epoch, leaseTokenHash });
 				return {
 					ok: false,
-					denied: false,
-					reason: "impure_exception_uncertain",
+					denied: failure.refused,
+					reason: failure.refused ? "handler_refused_uncertain" : "impure_exception_uncertain",
 					logicalIdentity,
 					attemptId,
 					epoch,
@@ -625,7 +675,7 @@ export class Stage2CGovernedExecutionLayer {
 			await arj.resolve({ logicalIdentity, attemptId, terminalClass: "failed_clean" });
 			return {
 				ok: false,
-				denied: false,
+				denied: failure.refused,
 				reason: "failed_clean",
 				logicalIdentity,
 				attemptId,
