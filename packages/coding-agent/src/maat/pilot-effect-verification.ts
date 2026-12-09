@@ -14,44 +14,92 @@
  *  - Fail closed: with no content commitment, no ownership commitment, or an
  *    unreadable path, the result is `verified: false` (never "assume success").
  *
- * CAUSALITY (refusal-causality correction, KNOWN-ISSUES KI-1)
- * ------------------------------------------------------------
+ * CAUSALITY (refusal-causality correction, KNOWN-ISSUES KI-1; control J)
+ * ----------------------------------------------------------------------
  * "The declared file now matches the commitment" is NOT, by itself, proof that
  * THIS attempt produced it. A stale artifact that already matched — because the
  * write was a declared idempotent overwrite, or because an earlier attempt (or
  * an operator) left the exact bytes there — used to verify an attempt whose
- * handler had refused and written nothing. That is how a refusal became a
+ * handler had refused and written nothing. That is how a refusal became an
  * `effect_verified` receipt and an `attempt_succeeded` record.
  *
- * So the oracle is now STATE-BASED and ATTEMPT-BOUND:
+ * So the oracle is STATE-BASED and ATTEMPT-BOUND:
  *   1. `captureFilesystemPreState` records (exists, size, mtime_ns, ctime_ns,
- *      inode, sha256) BEFORE the attempt runs, together with the capture
- *      timestamp and the attempt/action identity that is capturing.
+ *      inode, sha256) BEFORE the attempt runs, together with the executor's
+ *      MONOTONIC capture sequence and the attempt/action identity capturing it.
  *   2. Verification re-observes the path and requires the post-state to be
  *      DIFFERENT from the pre-state (something changed) AND to satisfy the
  *      declared commitment (it changed into the intended consequence).
- *   3. The change must be attributable to this attempt: the post mtime/ctime
- *      must not precede the capture, and the observation must be bound to the
- *      SAME attemptId/actionId that captured it.
+ *   3. The change must be attributable to this attempt.
  *   4. A path that already matched and did NOT change is `unverified`
- *      (`preexisting_artifact`); a change whose timestamps precede the capture,
- *      or an observation that cannot be bound to an attempt, is `uncertain` —
- *      an explicit THIRD state that the layer must never treat as success.
+ *      (`preexisting_artifact`); an observation that cannot be bound to an
+ *      attempt, a stamp that regresses against the baseline, or a path that is
+ *      still being written is `uncertain` — an explicit THIRD state that the
+ *      layer must never treat as success.
+ *
+ * CONTROL J — OWNER'S RULE (why there is no clock margin here any more)
+ * ---------------------------------------------------------------------
+ * An earlier revision compared the post stamps with `Date.now()` minus a fixed
+ * `CAPTURE_CLOCK_MARGIN_NS`. That is structurally unsound: filesystem stamps
+ * are quantised to a coarse clock (~3.67 ms observed), so an in-process write
+ * can be stamped BEFORE a capture instant taken after it — a false negative —
+ * while any margin large enough to absorb that is also large enough to launder
+ * a recent artifact. No margin can be safe in both directions, so there is no
+ * margin. The comparison is INODE-LOCAL: post mtime/ctime against PRE mtime/
+ * ctime of the same path. Both readings come from the same inode clock with
+ * the same granularity, so quantisation cancels; back-dating still fails
+ * because the stamps run BACKWARDS against the baseline.
+ *
+ * Per the owner's rule, an inode-local timestamp transition is SUPPORTING
+ * evidence only — it may never establish action causality by itself. A verified
+ * verdict is the CONJUNCTION of independent checks, all of which must pass:
+ *   (a) attempt binding (the pre-state was captured for THIS attemptId),
+ *   (b) the declared consequence holds,
+ *   (c) the post-state differs from the captured baseline,
+ *   (d) an inode-local transition ordered against that baseline,
+ *   (e) the monotonic capture sequence advanced (ordering evidence that does
+ *       not depend on any wall clock), and
+ *   (f) the path is quiescent (a concurrently writing third process is caught).
+ * Any failure lands in `unverified` (no effect) or `uncertain` (causation not
+ * established) — never `verified`.
  */
 import { createHash } from "node:crypto";
 import { type BigIntStats, closeSync, openSync, readFileSync, readSync, type Stats, statSync } from "node:fs";
 import type { EffectVerificationOutcome } from "../governance/stage2c-execution.js";
 
 /**
- * Clock-granularity margin (1 ms) subtracted from the capture instant.
+ * Executor's monotonic capture sequence (control J, requirement (d)).
  *
- * `Date.now()` is millisecond-resolution while ext4/tmpfs stamp mtime/ctime
- * with (coarse) nanosecond values computed from the same realtime clock; a
- * legitimate write can therefore land a fraction of a millisecond "before" our
- * capture stamp. The margin only ever makes a REAL, later write acceptable; it
- * is far too small to launder an artifact that predates the attempt.
+ * Every pre-state records the value at capture; every verification records the
+ * value at observation. Ordering "baseline captured → post observed" is then a
+ * property of a counter that cannot move backwards, INDEPENDENT of `Date.now()`
+ * and of any filesystem clock. There is deliberately no wall-clock margin.
  */
-const CAPTURE_CLOCK_MARGIN_NS = 1_000_000n;
+let captureSeqCounter = 0n;
+
+/** Advance and return the monotonic capture sequence (strictly increasing). */
+export function nextCaptureSeq(): bigint {
+	captureSeqCounter += 1n;
+	return captureSeqCounter;
+}
+
+/** Current monotonic capture sequence (read-only; does not advance). */
+export function currentCaptureSeq(): bigint {
+	return captureSeqCounter;
+}
+
+/**
+ * Quiescence probe interval (ms). Deliberately just above the observed
+ * filesystem clock granularity (~3.67 ms): a third process still writing the
+ * path makes two readings this far apart diverge, which is a concurrency
+ * signal — never a success signal.
+ */
+const STABILITY_PROBE_INTERVAL_MS = 6;
+
+function sleepSync(ms: number): void {
+	const buffer = new Int32Array(new SharedArrayBuffer(4));
+	Atomics.wait(buffer, 0, 0, ms);
+}
 
 /** Caller-declared intended consequence (trusted composition-root input, not the handler). */
 export interface PilotEffectIntent {
@@ -93,8 +141,20 @@ export interface PilotEffectFileState {
 /** Pre-attempt state captured BEFORE the handler runs (the causal baseline). */
 export interface PilotEffectPreState extends PilotEffectFileState {
 	path: string;
-	/** Capture instant in nanoseconds since the epoch (decimal string). */
+	/**
+	 * Wall-clock capture instant, AUDIT ONLY. It is never compared with a
+	 * filesystem stamp to decide causality (control J: no margin, no absolute
+	 * wall-clock comparison anywhere in the verdict).
+	 */
 	capturedAtNs: string;
+	/**
+	 * Executor's monotonic capture sequence at capture. Required: it is the
+	 * ordering evidence for "captured before observed" that does not depend on
+	 * any clock, so it cannot be quantised, skewed or faked by a stamp.
+	 */
+	captureSeq: string;
+	/** `process.hrtime.bigint()` at capture — a second, clock-monotonic ordering witness. */
+	capturedAtMonoNs: string;
 	/** Attempt that captured this baseline; verification must match it. */
 	attemptId?: string;
 	/** Action that captured this baseline; verification must match it. */
@@ -223,7 +283,10 @@ export function captureFilesystemPreState(
 	return {
 		path: intent.path,
 		...state,
+		// Audit-only wall clock. The DECISION uses `captureSeq` (monotonic), never this.
 		capturedAtNs: (BigInt(Date.now()) * 1_000_000n).toString(),
+		captureSeq: nextCaptureSeq().toString(),
+		capturedAtMonoNs: process.hrtime.bigint().toString(),
 		...(binding.attemptId !== undefined ? { attemptId: binding.attemptId } : {}),
 		...(binding.actionId !== undefined ? { actionId: binding.actionId } : {}),
 	};
@@ -376,34 +439,182 @@ function bindingVerdict(
 }
 
 /**
+ * INODE-LOCAL TRANSITION (control J, requirement (b)).
+ *
+ * Compares the post stamps with the PRE stamps of the SAME path and the same
+ * filesystem clock — never with a wall-clock instant and never with a margin.
+ * Both readings carry the same quantisation, so granularity cancels. Back-dating
+ * still fails, because the stamps run BACKWARDS against the baseline.
+ *
+ * This is SUPPORTING evidence only; `verifyPilotEffect` requires it together
+ * with attempt binding and the monotonic sequence before it will verify.
+ */
+function inodeLocalTransition(
+	pre: PilotEffectPreState,
+	post: PilotEffectSchemaFacts,
+): { ok: true; basis: string } | { ok: false; code: string; detail: string } {
+	const mtime = post.mtimeNs !== undefined ? BigInt(post.mtimeNs) : undefined;
+	const ctime = post.ctimeNs !== undefined ? BigInt(post.ctimeNs) : undefined;
+	if (mtime === undefined || ctime === undefined) {
+		return { ok: false, code: "timestamps_unobservable", detail: "the post-state carries no comparable mtime/ctime" };
+	}
+	// CREATION: the path did not exist when this attempt captured its baseline,
+	// so any stamp on it now belongs to an object placed after the capture.
+	if (!pre.exists) {
+		return { ok: true, basis: `path absent at capture, present now (mtime_ns=${mtime}, ctime_ns=${ctime})` };
+	}
+	const preMtime = pre.mtimeNs !== undefined ? BigInt(pre.mtimeNs) : undefined;
+	const preCtime = pre.ctimeNs !== undefined ? BigInt(pre.ctimeNs) : undefined;
+	if (preMtime === undefined || preCtime === undefined) {
+		return { ok: false, code: "timestamps_unobservable", detail: "the pre-state carries no comparable mtime/ctime" };
+	}
+	// BACK-DATING: the same path's stamps regress against their own pre-attempt
+	// values. No clock margin is involved, so no margin can mask this.
+	if (mtime < preMtime || ctime < preCtime) {
+		return {
+			ok: false,
+			code: "timestamps_precede_capture",
+			detail: `post mtime_ns=${mtime} ctime_ns=${ctime} regress against the pre-attempt baseline mtime_ns=${preMtime} ctime_ns=${preCtime}: the artifact is older than this attempt`,
+		};
+	}
+	// POSITIVE TRANSITION: either the object was replaced (new inode, as the
+	// governed write's atomic link/rename does) or a stamp advanced within the
+	// same inode. Either is an inode-local change ordered against the baseline.
+	const inoChanged = pre.ino !== undefined && post.ino !== undefined && pre.ino !== post.ino;
+	const advanced = mtime > preMtime || ctime > preCtime;
+	if (!inoChanged && !advanced) {
+		return {
+			ok: false,
+			code: "no_inode_transition",
+			detail: `post mtime_ns=${mtime} ctime_ns=${ctime} did not advance and the inode did not change (pre mtime_ns=${preMtime} ctime_ns=${preCtime} ino=${pre.ino ?? "?"} post ino=${post.ino ?? "?"}): the change cannot be ordered against this attempt`,
+		};
+	}
+	return {
+		ok: true,
+		basis: inoChanged
+			? `inode replaced ${pre.ino ?? "?"} -> ${post.ino ?? "?"} (mtime_ns ${preMtime} -> ${mtime})`
+			: `inode-local stamp advanced mtime_ns ${preMtime} -> ${mtime}, ctime_ns ${preCtime} -> ${ctime}`,
+	};
+}
+
+/**
+ * Ordering evidence independent of ANY clock (control J, requirement (d)).
+ *
+ * The pre-state's monotonic sequence must be strictly older than this
+ * observation's, and (when both are recorded) `process.hrtime` must agree. A
+ * pre-state that is not strictly older than the observation did not precede it
+ * and cannot be its baseline.
+ */
+function sequenceVerdict(
+	pre: PilotEffectPreState,
+	observationSeq: bigint,
+	observedAtMonoNs: bigint,
+): { ok: true; basis: string } | { ok: false; code: string; detail: string } {
+	let preSeq: bigint;
+	try {
+		preSeq = BigInt(pre.captureSeq);
+	} catch {
+		return { ok: false, code: "capture_sequence_invalid", detail: `pre-state captureSeq ${String(pre.captureSeq)} is not an integer` };
+	}
+	if (observationSeq <= preSeq) {
+		return {
+			ok: false,
+			code: "capture_sequence_violation",
+			detail: `observation sequence ${observationSeq} does not follow the pre-state capture sequence ${preSeq}`,
+		};
+	}
+	if (pre.capturedAtMonoNs !== undefined) {
+		try {
+			if (observedAtMonoNs <= BigInt(pre.capturedAtMonoNs)) {
+				return {
+					ok: false,
+					code: "capture_sequence_violation",
+					detail: `monotonic observation ${observedAtMonoNs} does not follow the pre-state capture ${pre.capturedAtMonoNs}`,
+				};
+			}
+		} catch {
+			return { ok: false, code: "capture_sequence_invalid", detail: "pre-state capturedAtMonoNs is not an integer" };
+		}
+	}
+	return { ok: true, basis: `captureSeq ${preSeq} < observationSeq ${observationSeq}` };
+}
+
+/**
+ * QUIESCENCE (control J): re-read the path after a short interval. If the object
+ * is still changing, a third process is writing it during this attempt — the
+ * effect cannot be attributed to the attempt, so the verdict is uncertain.
+ */
+function quiescenceVerdict(
+	path: string,
+	first: PilotEffectSchemaFacts,
+): { ok: true } | { ok: false; code: string; detail: string } {
+	sleepSync(STABILITY_PROBE_INTERVAL_MS);
+	let second: BigIntStats;
+	try {
+		second = statSync(path, { bigint: true });
+	} catch (error) {
+		return {
+			ok: false,
+			code: "concurrent_modification",
+			detail: `the path became unobservable during the stability probe (${(error as NodeJS.ErrnoException).code ?? "error"})`,
+		};
+	}
+	const changed =
+		String(second.ino) !== String(first.ino ?? "") ||
+		Number(second.size) !== Number(first.size ?? -1) ||
+		second.mtimeNs.toString() !== String(first.mtimeNs ?? "") ||
+		second.ctimeNs.toString() !== String(first.ctimeNs ?? "");
+	if (changed) {
+		return {
+			ok: false,
+			code: "concurrent_modification",
+			detail: `the path changed during the ${STABILITY_PROBE_INTERVAL_MS} ms stability probe (ino/size/mtime/ctime): another writer is active, so this attempt's causation is not established`,
+		};
+	}
+	return { ok: true };
+}
+
+/**
  * Build the Stage 2C effect-evidence outcome from the observation.
  *
- * `binding` carries the pre-attempt baseline (`captureFilesystemPreState`) and
- * the attempt identity. Verified requires ALL of: the post-state differs from
- * the baseline, the post-state satisfies the declared commitment, the
- * observation is bound to the same attempt, and the post timestamps do not
- * precede the capture. Anything weaker is `unverified` or `uncertain`.
+ * VERIFIED is the CONJUNCTION of six independent checks — attempt binding, the
+ * declared consequence, a post-state different from the baseline, an inode-local
+ * transition ordered against that baseline, an advanced monotonic capture
+ * sequence, and quiescence. No single check — least of all a timestamp
+ * comparison — can establish causality alone; any failure is `unverified` or
+ * `uncertain`, never `verified`.
  */
 export function verifyPilotEffect(
 	intent: PilotEffectIntent,
 	defaults: { ownerUid?: number; ownerName?: string } = {},
 	binding?: { preState?: PilotEffectPreState; attemptId?: string; actionId?: string },
 ): EffectVerificationOutcome {
+	// The observation is ordered BEFORE the filesystem read, against the same
+	// monotonic sequence the pre-state recorded.
+	const observationSeq = nextCaptureSeq();
+	const observedAtMonoNs = process.hrtime.bigint();
 	const observation = observeFilesystemEffect(intent, defaults);
+	const checks: Record<string, string> = {};
 	const observed: Record<string, unknown> = {
 		path: observation.path,
 		exists: observation.exists,
 		intendedSha256: observation.intendedSha256,
 		facts: observation.facts,
 		detail: observation.detail,
+		observationSeq: observationSeq.toString(),
+		observedAtMonoNs: observedAtMonoNs.toString(),
 		...(binding?.preState ? { preState: binding.preState } : {}),
 		...(binding?.attemptId !== undefined ? { attemptId: binding.attemptId } : {}),
 	};
-	const verdict = (outcome: "unverified" | "uncertain", code: string, detail: string): EffectVerificationOutcome => ({
+	const verdict = (
+		outcome: "unverified" | "uncertain",
+		code: string,
+		detail: string,
+	): EffectVerificationOutcome => ({
 		verified: false,
 		outcome,
 		code,
-		observed,
+		observed: { ...observed, checks: { ...checks, failed: code } },
 		detail,
 	});
 
@@ -415,49 +626,54 @@ export function verifyPilotEffect(
 			"no pre-attempt state was captured: this observation cannot be attributed to the attempt",
 		);
 	}
+	// (1) ATTEMPT BINDING — a REQUIRED conjunct, never a fallback.
 	const bound = bindingVerdict(pre, binding);
+	checks.attempt_binding = bound.ok ? `ok:${pre.attemptId}` : bound.code;
 	if (!bound.ok) return verdict("uncertain", bound.code, bound.detail);
 
-	// The declared consequence does NOT hold after the attempt.
+	// (2) The declared consequence must hold after the attempt.
 	if (!observation.verified) {
+		checks.declared_consequence = observation.facts.exists ? "mismatch" : "absent";
 		return verdict(
 			"unverified",
 			observation.facts.exists ? "declared_consequence_mismatch" : "declared_consequence_absent",
 			observation.detail,
 		);
 	}
+	checks.declared_consequence = "ok";
 
-	// It holds — but did THIS attempt change anything? An artifact that already
-	// matched and did not change is a PRE-EXISTING artifact, not this effect.
+	// (3) Something must have changed: an artifact that already matched and did
+	// not change is PRE-EXISTING, not this effect.
 	if (unchanged(pre, observation.facts)) {
+		checks.state_change = "none";
 		return verdict(
 			"unverified",
 			"preexisting_artifact",
 			"the declared consequence already held before the attempt and the path did not change: no effect of this attempt was observed",
 		);
 	}
+	checks.state_change = "changed";
 
-	// The change must follow the capture instant (it must be attributable to
-	// this attempt), or the artifact is older than the attempt that "verified" it.
-	const capturedAt = BigInt(pre.capturedAtNs) - CAPTURE_CLOCK_MARGIN_NS;
-	const mtimeNs = observation.facts.mtimeNs !== undefined ? BigInt(observation.facts.mtimeNs) : undefined;
-	const ctimeNs = observation.facts.ctimeNs !== undefined ? BigInt(observation.facts.ctimeNs) : undefined;
-	if (mtimeNs === undefined || ctimeNs === undefined) {
-		return verdict("uncertain", "timestamps_unobservable", "the post-state carries no comparable mtime/ctime");
-	}
-	if (ctimeNs < capturedAt || mtimeNs < capturedAt) {
-		return verdict(
-			"uncertain",
-			"timestamps_precede_capture",
-			`post mtime_ns=${mtimeNs} ctime_ns=${ctimeNs} do not follow the capture instant ${pre.capturedAtNs}: the artifact is older than this attempt`,
-		);
-	}
+	// (4) Inode-local transition ordered against the captured baseline.
+	const transition = inodeLocalTransition(pre, observation.facts);
+	checks.inode_local_transition = transition.ok ? transition.basis : transition.code;
+	if (!transition.ok) return verdict("uncertain", transition.code, transition.detail);
+
+	// (5) Ordering evidence that does not depend on any clock.
+	const sequence = sequenceVerdict(pre, observationSeq, observedAtMonoNs);
+	checks.capture_sequence = sequence.ok ? sequence.basis : sequence.code;
+	if (!sequence.ok) return verdict("uncertain", sequence.code, sequence.detail);
+
+	// (6) Quiescence: a concurrently writing third process is not this attempt.
+	const quiescent = quiescenceVerdict(intent.path, observation.facts);
+	checks.quiescence = quiescent.ok ? "ok" : quiescent.code;
+	if (!quiescent.ok) return verdict("uncertain", quiescent.code, quiescent.detail);
 
 	return {
 		verified: true,
 		outcome: "verified",
-		observed,
-		detail: `${observation.detail}; changed after capture (mtime_ns=${mtimeNs} >= ${pre.capturedAtNs}) and bound to attempt ${pre.attemptId}`,
+		observed: { ...observed, checks },
+		detail: `${observation.detail}; ${transition.basis}; ${sequence.basis}; bound to attempt ${pre.attemptId}`,
 	};
 }
 
