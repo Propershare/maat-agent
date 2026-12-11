@@ -57,8 +57,14 @@ prime_agent_screen_status=
 prime_agent_screen_detail=
 prime_agent_screen_question=
 prime_agent_animation_frame=0
+prime_agent_containment=required
+prime_agent_version_arg=""
+prime_agent_script_dir=""
+prime_agent_shell_config_snapshot=""
 
 main() {
+	prime_agent_parse_args "$@"
+
 	if [ "$prime_agent_base_url" = "$prime_agent_unconfigured_base_url" ]; then
 		printf 'error: installer download URL is not configured.\n' >&2
 		printf 'Set PRIME_AGENT_DOWNLOAD_BASE_URL or use the installer published by the release workflow.\n' >&2
@@ -98,7 +104,7 @@ main() {
 		fi
 	fi
 
-	version="$(resolve_prime_agent_version "$@")"
+	version="$(resolve_prime_agent_version "$prime_agent_version_arg")"
 	tarball_name="$prime_agent_package-$version.tgz"
 	tarball_url="$prime_agent_base_url/releases/v$version/$tarball_name"
 
@@ -109,8 +115,12 @@ main() {
 	prime_agent_download_dir="$download_dir"
 	tarball_path="$download_dir/$tarball_name"
 
+	prime_agent_containment_gate
+
 	download_prime_agent_package "$version" "$tarball_url" "$tarball_path"
+	prime_agent_snapshot_shell_config
 	install_prime_agent_package "$tarball_path"
+	prime_agent_verify_shell_config
 	rm -rf "$download_dir"
 	prime_agent_download_dir=
 
@@ -1614,6 +1624,132 @@ Finalizing npm install."
 			"Installing Prime Agent" \
 			"$npm_install_details" \
 			env PRIME_AGENT_BOOTSTRAP_TOOLS_ON_INSTALL=1 npm install -g --no-fund --no-audit --loglevel=error --progress=false "$tarball_path"
+	fi
+}
+
+# ---------------------------------------------------------------------------
+# Argument validation, containment gate and shell-configuration guard.
+# Packaging layer only: no certified runtime source is affected.
+# ---------------------------------------------------------------------------
+prime_agent_usage() {
+	cat <<'USAGE'
+Usage: install.sh [version|stable|beta] [--containment required|skip]
+  --containment required   refuse to install unless containment can be established (default)
+  --containment skip       install without containment provisioning (degraded, warns loudly)
+USAGE
+}
+
+prime_agent_parse_args() {
+	while [ "$#" -gt 0 ]; do
+		case "$1" in
+			--containment)
+				if [ "$#" -lt 2 ]; then
+					printf 'error: --containment requires a value (required or skip)\n' >&2
+					prime_agent_usage >&2
+					exit 2
+				fi
+				prime_agent_containment="$2"
+				shift 2
+				;;
+			--containment=*)
+				prime_agent_containment="${1#*=}"
+				shift
+				;;
+			-h|--help)
+				prime_agent_usage
+				exit 0
+				;;
+			--*)
+				printf 'error: unknown option: %s\n' "$1" >&2
+				prime_agent_usage >&2
+				exit 2
+				;;
+			*)
+				if [ -n "$prime_agent_version_arg" ]; then
+					printf 'error: unexpected argument: %s\n' "$1" >&2
+					prime_agent_usage >&2
+					exit 2
+				fi
+				prime_agent_version_arg="$1"
+				shift
+				;;
+		esac
+	done
+	case "$prime_agent_containment" in
+		required|skip) ;;
+		*)
+			printf 'error: invalid --containment value: %s (expected required or skip)\n' "$prime_agent_containment" >&2
+			exit 2
+			;;
+	esac
+}
+
+prime_agent_resolve_script_dir() {
+	case "${0:-}" in
+		*/*) prime_agent_script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd) || prime_agent_script_dir="" ;;
+		*) prime_agent_script_dir="" ;;
+	esac
+}
+
+prime_agent_containment_gate() {
+	prime_agent_resolve_script_dir
+	containment_script="$prime_agent_script_dir/scripts/maat-containment.sh"
+	if [ "$prime_agent_containment" = skip ]; then
+		printf '\n\033[1m  WARNING: containment NOT provisioned (--containment skip)\033[0m\n'
+		printf '  This installation is unconfined. A deployment that requires containment must run:\n'
+		printf '    sh scripts/maat-containment.sh provision && sh scripts/maat-containment.sh verify\n\n'
+		return 0
+	fi
+	if [ ! -f "$containment_script" ]; then
+		printf 'error: cannot establish required containment.\n' >&2
+		printf '  containment entrypoint not found: %s\n' "$containment_script" >&2
+		printf '  Install from a full release archive, or pass --containment skip for a CLI-only install.\n' >&2
+		exit 3
+	fi
+	if ! sh "$containment_script" preflight; then
+		printf 'error: cannot establish required containment (preflight failed above).\n' >&2
+		printf '  Remediate the missing mechanisms, or pass --containment skip for a CLI-only install.\n' >&2
+		exit 3
+	fi
+}
+
+prime_agent_snapshot_shell_config() {
+	prime_agent_shell_config_snapshot=$(mktemp -d 2>/dev/null) || {
+		printf 'error: cannot create shell-configuration snapshot directory\n' >&2
+		exit 1
+	}
+	: > "$prime_agent_shell_config_snapshot/index"
+	for rel in .bashrc .bash_profile .bash_login .profile .zshrc .zprofile .zshenv .config/fish/config.fish; do
+		src="$HOME/$rel"
+		[ -f "$src" ] || continue
+		mkdir -p "$prime_agent_shell_config_snapshot/$(dirname "$rel")"
+		cp -p "$src" "$prime_agent_shell_config_snapshot/$rel"
+		printf '%s\n' "$rel" >> "$prime_agent_shell_config_snapshot/index"
+	done
+}
+
+prime_agent_verify_shell_config() {
+	[ -n "$prime_agent_shell_config_snapshot" ] || return 0
+	changed=""
+	while IFS= read -r rel; do
+		[ -n "$rel" ] || continue
+		src="$HOME/$rel"
+		if [ ! -f "$src" ]; then
+			changed="$changed $rel(removed)"
+			continue
+		fi
+		if ! cmp -s "$src" "$prime_agent_shell_config_snapshot/$rel"; then
+			cp -p "$prime_agent_shell_config_snapshot/$rel" "$src"
+			changed="$changed $rel"
+		fi
+	done < "$prime_agent_shell_config_snapshot/index"
+	rm -rf "$prime_agent_shell_config_snapshot"
+	prime_agent_shell_config_snapshot=""
+	if [ -n "$changed" ]; then
+		printf '\n\033[1m  ERROR: installation modified your shell configuration:\033[0m%s\n' "$changed" >&2
+		printf '  The affected files were restored to their pre-install contents.\n' >&2
+		printf '  No installer step may modify shell configuration; this is a defect, not a feature.\n' >&2
+		exit 4
 	fi
 }
 

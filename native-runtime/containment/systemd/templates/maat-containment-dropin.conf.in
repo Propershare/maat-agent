@@ -1,0 +1,41 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# GENERATED FILE — DO NOT EDIT.
+#
+# Rendered by scripts/maat-containment.sh (subcommand: provision) from the
+# package-owned template, shipped at:
+#   @MAAT_CONTAINMENT_TEMPLATE@
+# Renderer version: @MAAT_CONTAINMENT_VERSION@
+#
+# A hand-edited file in this directory is NOT a supported input. The renderer
+# refuses to write while any foreign drop-in is present (override:
+# --allow-foreign-dropins, which permanently marks the effective confinement as
+# host-specific and uncertified). Re-provision instead of editing; if a local
+# deviation is genuinely required, it belongs in the shipped unit/template so
+# that verify can still prove what is running.
+#
+# PURPOSE
+#   Re-assert the security-relevant keys of maat-agent@.service from a file the
+#   package owns, so that drift in the installed unit file cannot silently drop
+#   AppArmor confinement, the empty capability bounding set, or network/user
+#   namespace isolation. Values are identical to the shipped unit on purpose:
+#   this is a pin, not an override.
+#
+# DELIBERATELY ABSENT (list-type settings)
+#   InaccessiblePaths= and SystemCallFilter= are list-type settings that systemd
+#   UNIONS with the unit's values instead of replacing them. Repeating them here
+#   would make the effective set harder to read without changing it, so they
+#   stay in the unit only.
+# ─────────────────────────────────────────────────────────────────────────────
+
+[Service]
+AppArmorProfile=maat-agent
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+PrivateUsers=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native

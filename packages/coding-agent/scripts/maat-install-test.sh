@@ -1,10 +1,9 @@
-#!/usr/bin/env bash
-set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
-WORK="$(mktemp -d /tmp/maat-install-test-XXXXXX)"
-cleanup() { rm -rf "$WORK"; }
-trap cleanup EXIT
-bash "$ROOT/packages/coding-agent/scripts/maat-portable-bundle.sh" "$WORK"
-"$WORK/install.sh" "$WORK/runtime" | tee "$WORK/install.log"
-grep -q 'maat-install-ok' "$WORK/install.log"
-echo "AUTOMATED_INSTALL_TEST=PASS"
+#!/usr/bin/env sh
+# RETIRED 2026-12-11 - do not use.
+#
+# This test harness invoked packages/coding-agent/scripts/maat-portable-bundle.sh,
+# which is not in the tree, so it failed at its first command. Installation is
+# exercised instead from a real release archive by the release verification
+# procedure (extract -> sh install.sh -> functional commands -> containment verify).
+printf '%s\n' "maat-install-test.sh is RETIRED: it depended on maat-portable-bundle.sh (absent)." >&2
+exit 2

@@ -189,6 +189,10 @@ function createReleasePackageJson(sourcePackage, packageName, releaseVersion, in
 	if (packageName === publicPackageName) {
 		packageJson.bin = {
 			[publicCommandName]: "dist/bundle/cli.js",
+			// The Ma'at runtime command must be installed alongside the public
+			// command: dist/maat/cli.js is shipped in the same tarball and is the
+			// entrypoint the deployment and containment tooling invokes.
+			maat: "dist/maat/cli.js",
 		};
 		packageJson.piConfig = {
 			...(packageJson.piConfig || {}),
