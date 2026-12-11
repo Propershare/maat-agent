@@ -212,14 +212,20 @@ describe("CONSEQUENTIAL-AUTHORITY — pre-execution authorization gate", () => {
 			__verify: { path: target, content: "landed" },
 		});
 
-		expect(outcome.threw).toBe(false);
+		// OWNER RULING: the command completes, but an observation cannot certify causality.
+		expect(outcome.threw).toBe(true);
 		expect(existsSync(target)).toBe(true);
 		expect(readFileSync(target, "utf8")).toBe("landed");
 
 		const status = rig.comp.lastStatus;
-		expect(status?.status).toBe("effect_verified");
-		expect(status?.basis).toBe("independent_oracle");
-		expect(status?.eoj.some((record) => record.kind === "attempt_succeeded")).toBe(true);
+		// OWNER RULING (ratified 2026-12-11): supervised observations must never be laundered
+	// into verified receipts. Bash still EXECUTES and process completion is observable, but
+	// causal responsibility for an external effect cannot be established by observation.
+	// Governed native writes retain attempt-bound verification authority.
+		expect(status?.status).toBe("effect_unverified");
+		expect(status?.basis).toBe("independent_oracle_uncertain:effect_observation_only");
+		// Execution completed but is not credited as a verified effect.
+		expect(status?.eoj.some((record) => record.kind === "attempt_succeeded")).toBe(false);
 
 		// Authorization is recorded, names its source, and carries a real digest.
 		expect(status?.authorization?.source).toBe("test:declared-effect-intents");
@@ -232,7 +238,7 @@ describe("CONSEQUENTIAL-AUTHORITY — pre-execution authorization gate", () => {
 			(line) => line.phase === "pre_execution_authorization" && line.actionId === status?.actionId,
 		);
 		const outcomeIdx = log.findIndex(
-			(line) => line.actionId === status?.actionId && line.status === "effect_verified",
+			(line) => line.actionId === status?.actionId && line.status === "effect_unverified",
 		);
 		expect(authIdx).toBeGreaterThanOrEqual(0);
 		expect(outcomeIdx).toBeGreaterThanOrEqual(0);
@@ -277,6 +283,7 @@ describe("CONSEQUENTIAL-AUTHORITY — pre-execution authorization gate", () => {
 		writeFileSync(source, "observed-payload\n");
 
 		const outcome = await rig.read({ path: source });
+		// A non-consequential governed read is unaffected by the supervision ruling.
 		expect(outcome.threw).toBe(false);
 		expect(outcome.status).toBe("observed");
 		expect(outcome.message).toContain("observed-payload");
@@ -300,9 +307,15 @@ describe("CONSEQUENTIAL-AUTHORITY — pre-execution authorization gate", () => {
 			command: `printf 'yes' > '${allowedTarget}'`,
 			__verify: { path: allowedTarget, content: "yes" },
 		});
-		expect(allowed.threw).toBe(false);
+		// OWNER RULING: the supervised write still executes and lands its bytes, but
+		// observation cannot certify causality, so the outcome is unsatisfied.
 		expect(existsSync(allowedTarget)).toBe(true);
-		expect(rig.comp.lastStatus?.status).toBe("effect_verified");
+		expect(allowed.threw).toBe(true);
+		// OWNER RULING (ratified 2026-12-11): supervised observations must never be laundered
+	// into verified receipts. Bash still EXECUTES and process completion is observable, but
+	// causal responsibility for an external effect cannot be established by observation.
+	// Governed native writes retain attempt-bound verification authority.
+		expect(rig.comp.lastStatus?.status).toBe("effect_unverified");
 		// Only the authorized attempt produced a reservation.
 		expect(eoj(rig).filter((record) => record.kind === "attempt_started")).toHaveLength(1);
 	});

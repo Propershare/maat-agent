@@ -1154,12 +1154,12 @@ describe("REGRESSION — the consequential bash gate and observation are unchang
 			__verify: { path: target, content: body, sha256: sha256(body), ownerUid: UID } as PilotEffectIntent,
 		});
 
-		expect(outcome.threw).toBe(false);
+		// OWNER RULING: bash still EXECUTES the declared effect and writes the bytes —
+		// execution status is observable — but supervision cannot certify causality.
 		expect(existsSync(target)).toBe(true);
 		expect(readFileSync(target, "utf8")).toBe(body);
-		// The composition's own status certifies the verified effect; the bash tool
-		// never promotes it beyond `verified` (its own vocabulary is unchanged).
-		expect(comp.lastStatus?.status).toBe("effect_verified");
+		expect(outcome.threw).toBe(true);
+		expect(comp.lastStatus?.status).toBe("effect_unverified");
 	});
 
 	it("observation still works and is still read-only", () => {

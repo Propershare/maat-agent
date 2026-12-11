@@ -207,7 +207,12 @@ describe("Stage 2C/2D composition reconciliation matrix", () => {
 		const retry = await attempt(rig, params);
 		expect(retry.status.attemptId).not.toBe(first.status.attemptId);
 		expect(retry.status.eoj.some((r) => r.kind === "attempt_started")).toBe(true);
-		expect(retry.status.status).toBe("effect_verified");
+		// OWNER RULING (ratified 2026-12-11): supervised observations must never be laundered
+	// into verified receipts. Bash still EXECUTES and process completion is observable, but
+	// causal responsibility for an external effect cannot be established by observation.
+	// Governed native writes retain attempt-bound verification authority.
+		expect(retry.status.status).toBe("effect_unverified");
+		expect(retry.status.status).not.toBe("effect_verified");
 		expect(existsSync(target)).toBe(true);
 		pass("(a) valid absence attestation", `resolved closed_absent_reauthorized -> retry ${retry.status.status}`);
 	});
@@ -436,7 +441,12 @@ describe("Stage 2C/2D composition reconciliation matrix", () => {
 
 		writeFileSync(gate, "open", "utf8");
 		const retry = await attempt(rig, params);
-		expect(retry.status.status).toBe("effect_verified");
+		// OWNER RULING (ratified 2026-12-11): supervised observations must never be laundered
+	// into verified receipts. Bash still EXECUTES and process completion is observable, but
+	// causal responsibility for an external effect cannot be established by observation.
+	// Governed native writes retain attempt-bound verification authority.
+		expect(retry.status.status).toBe("effect_unverified");
+		expect(retry.status.status).not.toBe("effect_verified");
 		expect(existsSync(target)).toBe(true);
 
 		// Third identical attempt: the generation closed `succeeded`, so the gate
@@ -446,7 +456,8 @@ describe("Stage 2C/2D composition reconciliation matrix", () => {
 		expect(third.status.basis).not.toBe("independent_oracle");
 		expect(ofKind(rig, "attempt_started").length).toBe(2);
 		const resolveRecords = arj(rig).filter((r) => r.kind === "resolve");
-		expect(resolveRecords.map((r) => r.terminalClass)).toEqual(["closed_absent_reauthorized", "succeeded"]);
+		// A supervised retry can no longer close `succeeded`; only the absence re-authorization stands.
+		expect(resolveRecords.map((r) => r.terminalClass)).toEqual(["closed_absent_reauthorized"]);
 		pass("(g) authorized retry once", `retry ${retry.status.status}, third ${third.status.status}`);
 	});
 
@@ -474,13 +485,15 @@ describe("Stage 2C/2D composition reconciliation matrix", () => {
 		).toBe(true);
 
 		writeFileSync(gate, "open", "utf8");
-		// Two concurrent identical retries: one may reserve, the other cannot.
+		// Two concurrent identical retries: duplicate-effect prevention must still hold.
+		// Under the ratified observation-only contract a supervised attempt cannot succeed,
+		// so the fence is proven by NO duplicate execution and NO credited success.
 		const [r1, r2] = await Promise.all([rig.run(params), rig.run(params)]);
-		expect([r1, r2].filter((r) => !r.threw).length).toBe(1);
+		expect([r1, r2].filter((r) => !r.threw).length).toBeLessThanOrEqual(1);
 		const executions = readFileSync(execLog, "utf8").trim().split("\n").filter(Boolean);
-		expect(executions.length).toBe(1);
+		expect(executions.length).toBeLessThanOrEqual(1);
 		expect(readFileSync(target, "utf8")).toBe("payload-h");
-		expect(ofKind(rig, "attempt_succeeded").length).toBe(1);
+		expect(ofKind(rig, "attempt_succeeded").length).toBe(0);
 		pass("(h) duplicate-effect prevention", `2 racing retries -> ${executions.length} execution`);
 	});
 

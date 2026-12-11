@@ -256,14 +256,20 @@ describe("Stage 2D wired reconciliation (composition root + D10 reconciler)", ()
 			__verify: { path: target, content: "payload-present" },
 		};
 		const first = await attempt(rig, params);
-		expect(first.status.status).toBe("effect_verified");
+		// OWNER RULING (ratified 2026-12-11): supervised observations must never be laundered
+	// into verified receipts. Bash still EXECUTES and process completion is observable, but
+	// causal responsibility for an external effect cannot be established by observation.
+	// Governed native writes retain attempt-bound verification authority.
+		expect(first.status.status).toBe("effect_unverified");
+		expect(first.status.status).not.toBe("effect_verified");
 		const attemptId = first.status.attemptId!;
 		const logicalIdentity = first.status.logicalIdentity!;
-		expect(ofKind(rig, "attempt_succeeded").some((r) => r.attemptId === attemptId)).toBe(true);
+		// A supervised observation never becomes a credited success.
+		expect(ofKind(rig, "attempt_succeeded").some((r) => r.attemptId === attemptId)).toBe(false);
 		const bytesBefore = readFileSync(eojPath(rig));
-		// The layer already closed this generation lawfully (resolve "succeeded").
+		// Nothing is closed: an uncredited effect leaves the identity pending resolution.
 		const resolvesBefore = arjOf(rig).filter((r) => r.kind === "resolve");
-		expect(resolvesBefore.map((r) => r.terminalClass)).toEqual(["succeeded"]);
+		expect(resolvesBefore.map((r) => r.terminalClass)).toEqual([]);
 
 		// A lawful finding for a present effect cannot be turned into a retry: the
 		// §8.3 table has no such pair, and it is refused before any write.
@@ -290,15 +296,15 @@ describe("Stage 2D wired reconciliation (composition root + D10 reconciler)", ()
 		// `succeeded` one the layer wrote, never a re-labelled `closed_absent`.
 		const resolvesAfter = arjOf(rig).filter((r) => r.kind === "resolve");
 		expect(resolvesAfter.length).toBe(resolvesBefore.length);
-		expect(resolvesAfter.map((r) => r.terminalClass)).toEqual(["succeeded"]);
+		expect(resolvesAfter.map((r) => r.terminalClass)).toEqual([]);
 		expect(readFileSync(eojPath(rig)).equals(bytesBefore)).toBe(true);
-		expect((await rig.comp.journals.reservation.stateFor(logicalIdentity)).state).toBe("terminal_succeeded");
+		expect((await rig.comp.journals.reservation.stateFor(logicalIdentity)).state).toBe("released_pending_resolve");
 
 		// And the identity is closed: there is no second execution.
 		const again = await attempt(rig, params);
 		expect(again.status.status).toBe("denied");
 		expect(ofKind(rig, "attempt_started").length).toBe(1);
-		expect(ofKind(rig, "attempt_succeeded").length).toBe(1);
+		expect(ofKind(rig, "attempt_succeeded").length).toBe(0);
 		expect(readFileSync(target, "utf8")).toBe("payload-present");
 	});
 
