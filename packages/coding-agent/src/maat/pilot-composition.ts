@@ -1344,7 +1344,6 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 		leaseExpiryMs: options.leaseExpiryMs ?? Math.max(execTimeoutMs * 2, 60_000),
 	});
 	const statuses = new Map<string, PilotExecutionStatus>();
-	const statusLogPath = `${stateRoot}/evidence/pilot-execution-status.jsonl`;
 	// Durable, single-use, authenticated execution receipts. Causality is
 	// established by consuming a receipt minted by the component that performed
 	// the effect — never by racing the filesystem clock (see attempt-receipts.ts).
