@@ -72,9 +72,11 @@ import {
 	GovernedDelegationDispatcher,
 } from "./delegation.js";
 import { type BrokerClient, GovernedActionService } from "./governed-actions.js";
+import { EffectReceiptStore } from "./attempt-receipts.js";
 import {
 	captureFilesystemPreState,
 	describePilotConsequence,
+	establishEffectReceipt,
 	type PilotEffectIntent,
 	type PilotEffectPreState,
 	sha256Text,
@@ -1052,6 +1054,13 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 	});
 	const statuses = new Map<string, PilotExecutionStatus>();
 	const statusLogPath = `${stateRoot}/evidence/pilot-execution-status.jsonl`;
+	// Durable, single-use, authenticated execution receipts. Causality is
+	// established by consuming a receipt minted by the component that performed
+	// the effect — never by racing the filesystem clock (see attempt-receipts.ts).
+	const attemptReceiptStore = new EffectReceiptStore({
+		dir: `${stateRoot}/effect-receipts`,
+		secret: options.identitySecret,
+	});
 
 	const contained = (argv: string[]): Promise<{ stdout: string; stderr: string }> =>
 		// Real maat-agent-run.sh takes the command argv directly; it fixes the rw workspace
@@ -1754,17 +1763,45 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 				attemptId,
 				actionId: request.actionId,
 			});
+			const receiptOperation = `tool.${request.toolName}`;
+			const receiptArgumentDigest = request.binding.argumentHash;
+			// The verify closure is MEMOIZED for this request: the Stage 2C layer calls
+			// it once (the success gate) and the composition calls it again to export
+			// the observed facts. The receipt is single-use, so both calls must observe
+			// ONE consumption — a genuine replay (a fresh attempt reusing this id)
+			// creates a new closure and hits the durable marker instead.
+			let oracleMemo: EffectVerificationOutcome | undefined;
+			let oracleComputed = false;
+			const verifyOnce = (): EffectVerificationOutcome => {
+				if (oracleComputed) {
+					return oracleMemo as EffectVerificationOutcome;
+				}
+				oracleComputed = true;
+				try {
+					oracleMemo = verifyPilotEffect(effectIntent, ownerDefaults, {
+						preState,
+						attemptId,
+						actionId: request.actionId,
+						receiptStore: attemptReceiptStore,
+						operation: receiptOperation,
+						argumentDigest: receiptArgumentDigest,
+					});
+				} catch {
+					oracleMemo = {
+						verified: false,
+						outcome: "uncertain",
+						code: "oracle_error",
+						detail: "the effect oracle threw; the effect cannot be credited",
+					};
+				}
+				return oracleMemo;
+			};
 			const contract: EffectEvidenceContract = {
 				intendedConsequence,
 				// The verify closure carries the SAME attempt binding (and the baseline)
 				// the layer will judge, so the exported facts and the layer's verdict
 				// describe one attempt — never a sibling's pre-state.
-				verify: () =>
-					verifyPilotEffect(effectIntent, ownerDefaults, {
-						preState,
-						attemptId,
-						actionId: request.actionId,
-					}),
+				verify: verifyOnce,
 			};
 			const descriptor: Stage2CExecuteDescriptor = {
 				binding: request.binding,
@@ -1852,6 +1889,24 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 								result.reason ?? "broker reported failure",
 							));
 				}
+				// ESTABLISHING EVIDENCE (attempt-bound receipt). Only reached when the
+				// handler COMPLETED (a refusal threw above), and minted only when the
+				// declared consequence is independently observed (a handler asserting
+				// success mints nothing). The receipt — not a timestamp — is what
+				// verification will consume.
+				establishEffectReceipt(attemptReceiptStore, {
+					intent: effectIntent,
+					defaults: ownerDefaults,
+					preState,
+					attemptId,
+					actionId: request.actionId,
+					executorId: options.actorId,
+					operation: receiptOperation,
+					argumentDigest: receiptArgumentDigest,
+					executionOutcome:
+						(result.result as { status?: unknown } | undefined)?.status === "written" ? "written" : "completed",
+					producer: request.toolName === "write_file" ? "governed_write" : "supervised_effect",
+				});
 				return result;
 			});
 

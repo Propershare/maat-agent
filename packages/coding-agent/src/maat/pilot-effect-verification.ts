@@ -66,6 +66,7 @@
 import { createHash } from "node:crypto";
 import { type BigIntStats, closeSync, openSync, readFileSync, readSync, type Stats, statSync } from "node:fs";
 import type { EffectVerificationOutcome } from "../governance/stage2c-execution.js";
+import type { AttemptReceipt, EffectReceiptStore, ObservedConsequence, ReceiptProducer } from "./attempt-receipts.js";
 
 /**
  * Executor's monotonic capture sequence (control J, requirement (d)).
@@ -575,19 +576,103 @@ function quiescenceVerdict(
 }
 
 /**
- * Build the Stage 2C effect-evidence outcome from the observation.
+ * Everything a verification needs to bind an observation to ONE attempt.
  *
- * VERIFIED is the CONJUNCTION of six independent checks — attempt binding, the
- * declared consequence, a post-state different from the baseline, an inode-local
- * transition ordered against that baseline, an advanced monotonic capture
- * sequence, and quiescence. No single check — least of all a timestamp
- * comparison — can establish causality alone; any failure is `unverified` or
- * `uncertain`, never `verified`.
+ * When `receiptStore` is supplied the verdict is RECEIPT-DRIVEN: causality is
+ * established by an authentic, attempt-bound, durably-consumed receipt minted by
+ * the component that performed the effect — not by filesystem timing. Without a
+ * store the oracle falls back to the legacy purely-observational path (used by
+ * unit tests that exercise the raw conjuncts).
  */
+export interface PilotEffectVerificationBinding {
+	preState?: PilotEffectPreState;
+	attemptId?: string;
+	actionId?: string;
+	/** The durable single-use receipt store (production path). */
+	receiptStore?: EffectReceiptStore;
+	/** The specific authorized operation the receipt must name (field 2). */
+	operation?: string;
+	/** The authorized argument digest the receipt must match (field 3). */
+	argumentDigest?: string;
+}
+
+/**
+ * Mint one attempt-bound receipt when — and only when — the declared consequence
+ * is objectively established. This is the establishing evidence of the effect;
+ * filesystem state is thereafter corroboration only.
+ *
+ * Establishment is producer-dependent:
+ *   - `governed_write`: the governed write itself placed and re-observed the
+ *     bytes (the composition only reaches here when the write path proved it), so
+ *     a receipt is minted for the effect it performed.
+ *   - `supervised_effect`: an effect performed by an uninstrumented process. A
+ *     receipt is minted only when the post-state actually CHANGED from the
+ *     attempt's captured baseline — a handler that wrote nothing (or found the
+ *     artifact already there) gets no receipt and can never be credited.
+ *
+ * A handler's return value / exit code / stdout never mints a receipt: only an
+ * independently observed consequence does.
+ */
+export function establishEffectReceipt(
+	store: EffectReceiptStore,
+	options: {
+		intent: PilotEffectIntent;
+		defaults?: { ownerUid?: number; ownerName?: string };
+		preState: PilotEffectPreState;
+		attemptId: string;
+		actionId: string;
+		executorId: string;
+		operation: string;
+		argumentDigest: string;
+		/** What the executor reports it did — recorded as an OUTCOME, never credited on its own. */
+		executionOutcome: string;
+		producer: ReceiptProducer;
+	},
+): AttemptReceipt | undefined {
+	const { intent, defaults = {}, preState, producer } = options;
+	const expectedSha = intent.sha256?.toLowerCase() ?? (intent.content !== undefined ? sha256Text(intent.content) : undefined);
+	const expectedUid =
+		intent.ownerUid ??
+		defaults.ownerUid ??
+		(intent.ownerName ?? defaults.ownerName ? resolveOwnerUid((intent.ownerName ?? defaults.ownerName) as string) : undefined);
+	if (!expectedSha || expectedUid === undefined) return undefined;
+	const observation = observeFilesystemEffect(intent, defaults);
+	// The declared consequence must hold NOW, independently observed — a handler
+	// that merely claims success mints nothing.
+	if (!observation.verified) return undefined;
+	// A supervised effect credits only a real change from the attempt's baseline.
+	// (A governed write performs and re-observes its own bytes — no such gate.)
+	if (producer === "supervised_effect" && unchanged(preState, observation.facts)) return undefined;
+	const consequence: ObservedConsequence = {
+		path: intent.path,
+		exists: observation.facts.exists === true,
+		...(observation.facts.sha256 !== undefined ? { sha256: observation.facts.sha256 } : {}),
+		...(observation.facts.size !== undefined ? { bytes: observation.facts.size } : {}),
+		...(observation.facts.uid !== undefined ? { uid: observation.facts.uid } : {}),
+		...(observation.facts.ino !== undefined ? { ino: observation.facts.ino } : {}),
+		observedMonoNs: process.hrtime.bigint().toString(),
+	};
+	try {
+		return store.mint({
+			executorId: options.executorId,
+			operation: options.operation,
+			argumentDigest: options.argumentDigest,
+			actionId: options.actionId,
+			attemptId: options.attemptId,
+			executionOutcome: options.executionOutcome,
+			observedConsequence: consequence,
+			producer,
+		});
+	} catch {
+		// A mint failure means NO establishing evidence: verification will fail closed.
+		return undefined;
+	}
+}
+
 export function verifyPilotEffect(
 	intent: PilotEffectIntent,
 	defaults: { ownerUid?: number; ownerName?: string } = {},
-	binding?: { preState?: PilotEffectPreState; attemptId?: string; actionId?: string },
+	binding?: PilotEffectVerificationBinding,
 ): EffectVerificationOutcome {
 	// The observation is ordered BEFORE the filesystem read, against the same
 	// monotonic sequence the pre-state recorded.
@@ -631,7 +716,108 @@ export function verifyPilotEffect(
 	checks.attempt_binding = bound.ok ? `ok:${pre.attemptId}` : bound.code;
 	if (!bound.ok) return verdict("uncertain", bound.code, bound.detail);
 
-	// (2) The declared consequence must hold after the attempt.
+	// ── RECEIPT-DRIVEN VERIFICATION (production path) ──────────────────────
+	// Causality is established by an authentic, attempt-bound receipt that was
+	// durably consumed, NOT by filesystem timing. This branch is entered only when
+	// a receipt store is configured; without one the legacy observational conjuncts
+	// below run (unit-test path that exercises the raw checks).
+	if (binding?.receiptStore) {
+		const expectedSha = observation.intendedSha256;
+		const expectedUid = observation.ownerUid;
+		if (!expectedSha) {
+			return verdict("unverified", "no_content_commitment", "no content commitment (sha256) declared: external success cannot be established");
+		}
+		if (expectedUid === undefined) {
+			return verdict("unverified", "no_owner_commitment", "no owner commitment declared: external success cannot be established");
+		}
+		// (R1) Authentic receipt + attempt/action/operation/argument binding + DURABLE
+		// single-use consumption. The consume marker is fsynced BEFORE this call
+		// returns, so a crash at the durability boundary can only leave the effect
+		// UNCREDITED. Field 5 (executionOutcome) is never consulted here.
+		const consumed = binding.receiptStore.consume({
+			expect: {
+				attemptId: binding.attemptId as string,
+				actionId: binding.actionId,
+				operation: binding.operation,
+				argumentDigest: binding.argumentDigest,
+				path: intent.path,
+				sha256: expectedSha,
+				uid: expectedUid,
+			},
+		});
+		checks.attempt_receipt = consumed.ok ? `ok:${consumed.receipt?.receiptId}` : consumed.code;
+		if (!consumed.ok) {
+			// No receipt ⇒ nothing this attempt performed can be credited (refusal,
+			// no-op, or a foreign writer's artifact all land here) — the fail-closed
+			// answer. Any other failure (forged / replayed / binding mismatch) is an
+			// explicit refusal to credit, never a success.
+			if (consumed.code === "no_receipt") {
+				return verdict("unverified", "no_attempt_receipt", consumed.detail);
+			}
+			return verdict("uncertain", consumed.code, consumed.detail);
+		}
+		// (R2) The declared consequence must hold NOW (independently re-observed).
+		if (!observation.verified) {
+			checks.declared_consequence = observation.facts.exists ? "mismatch" : "absent";
+			return verdict(
+				"unverified",
+				observation.facts.exists ? "declared_consequence_mismatch" : "declared_consequence_absent",
+				observation.detail,
+			);
+		}
+		checks.declared_consequence = "ok";
+		// (R3) Corroborate the current post-state against the consequence the receipt
+		// independently recorded (field 6). A mismatch means the effect the receipt
+		// attests is no longer the state on disk: refuse to credit.
+		const recorded = consumed.receipt?.observedConsequence;
+		const corroborated =
+			recorded !== undefined &&
+			recorded.exists === true &&
+			recorded.sha256 === observation.facts.sha256 &&
+			(recorded.uid === undefined || recorded.uid === observation.facts.uid);
+		checks.consequence_corroboration = corroborated ? "ok" : "mismatch";
+		if (!corroborated) {
+			return verdict(
+				"uncertain",
+				"consequence_not_corroborated",
+				"the current post-state does not match the independently observed consequence the receipt recorded",
+			);
+		}
+		// (R4) Producer-dependent extra corroboration.
+		//   governed_write: the performing component proved the write; no timing gate.
+		//   supervised_effect: an uninstrumented process — require a real change from
+		//   the attempt baseline, inode-local ordering (so a back-dated artifact can
+		//   never be attributed to this attempt) and quiescence (an actively writing
+		//   third process is never credited).
+		if (consumed.receipt?.producer === "supervised_effect") {
+			if (unchanged(pre, observation.facts)) {
+				checks.state_change = "none";
+				return verdict(
+					"unverified",
+					"preexisting_artifact",
+					"the declared consequence already held before the attempt and the path did not change: no effect of this attempt was observed",
+				);
+			}
+			checks.state_change = "changed";
+			const transition = inodeLocalTransition(pre, observation.facts);
+			checks.inode_local_transition = transition.ok ? transition.basis : transition.code;
+			if (!transition.ok) return verdict("uncertain", transition.code, transition.detail);
+			const quiescent = quiescenceVerdict(intent.path, observation.facts);
+			checks.quiescence = quiescent.ok ? "ok" : quiescent.code;
+			if (!quiescent.ok) return verdict("uncertain", quiescent.code, quiescent.detail);
+		} else {
+			checks.producer = "governed_write";
+		}
+		checks.capture_sequence = "receipt-bound"; // no process counter gates a receipt
+		return {
+			verified: true,
+			outcome: "verified",
+			observed: { ...observed, checks },
+			detail: `${observation.detail}; receipt ${consumed.receipt?.receiptId ?? "?"} (${consumed.receipt?.producer ?? "?"}) consumed once for attempt ${pre.attemptId}`,
+		};
+	}
+
+
 	if (!observation.verified) {
 		checks.declared_consequence = observation.facts.exists ? "mismatch" : "absent";
 		return verdict(
