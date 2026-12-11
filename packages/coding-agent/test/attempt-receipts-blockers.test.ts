@@ -295,22 +295,42 @@ describe("B8 — the quiescence probe on a busy path", () => {
 			let concurrent = 0;
 			let sawGate = false;
 			let credited = 0;
-			for (let i = 0; i < 16; i += 1) {
-				const id = ids(`b8sv-${i}`);
+			let attempts = 0;
+			// Why a histogram: a probe that never reaches the quiescence gate is
+			// indistinguishable from a missing gate. Recording every outcome code
+			// makes the difference visible in the failure message.
+			const codes: Record<string, number> = {};
+			const note = (code: string): void => {
+				codes[code] = (codes[code] ?? 0) + 1;
+			};
+			// Keep probing while the writer is demonstrably alive: on a loaded host
+			// the child can be descheduled between the pre-state capture and the
+			// mint (no observed change -> no receipt), so a fixed iteration count
+			// can measure the scheduler instead of the gate.
+			const probeDeadline = Date.now() + 20_000;
+			while (attempts < 64 && Date.now() < probeDeadline) {
+				if (exited) break; // the writer finished its own budget: a quiet path proves nothing here
+				const id = ids(`b8sv-${attempts}`);
 				const pre = captureFilesystemPreState(intent, { attemptId: id.attemptId, actionId: id.actionId });
 				const minted = mint(store, intent, pre, id, "supervised_effect");
-				if (!minted) continue; // churn caught mid-write at mint: no receipt, skip
+				if (!minted) {
+					note("mint:none");
+					continue; // no observed change at mint: no receipt, nothing to verify
+				}
+				attempts += 1;
 				const outcome = verifyReceipt(store, intent, pre, id);
+				note(outcome.verified ? "verified" : (outcome.code ?? "unknown"));
 				const checks = checksOf(outcome);
 				if (checks.quiescence !== undefined) sawGate = true;
 				if (outcome.code === "concurrent_modification") concurrent += 1;
 				if (outcome.verified) credited += 1;
+				if (attempts >= 16 && sawGate && concurrent > 0) break;
 			}
 			// The gate exists on the supervised path and, under an active writer,
 			// produces the fail-safe uncertainty — a busy path is NEVER credited.
-			expect(sawGate).toBe(true);
-			expect(concurrent).toBeGreaterThan(0);
-			expect(credited).toBe(0);
+			expect(sawGate, `quiescence gate never reached; outcomes=${JSON.stringify(codes)}`).toBe(true);
+			expect(concurrent, `no concurrent_modification; outcomes=${JSON.stringify(codes)}`).toBeGreaterThan(0);
+			expect(credited, `a busy path was credited; outcomes=${JSON.stringify(codes)}`).toBe(0);
 
 			// CONTROL: the same supervised accounting on the now-quiet path DOES
 			// verify. This proves the refusal above is caused by the concurrent
