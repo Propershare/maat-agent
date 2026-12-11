@@ -132,13 +132,26 @@ export type ConsumeCode =
 	| "argument_mismatch"
 	| "consequence_binding_mismatch"
 	| "receipt_replayed"
+	| "binding_incomplete"
 	| "store_error";
 
+/**
+ * What the consumer asserts a receipt must match. STRICT BY CONSTRUCTION:
+ * `actionId`, `operation` and `argumentDigest` are REQUIRED, not optional.
+ *
+ * An omitted binding field used to SKIP that check, which silently weakened the
+ * eight-field guarantee to "whatever the caller happened to ask for". A caller
+ * that leaves one out now gets `binding_incomplete` — a refusal to credit — so
+ * the guarantee can never be relaxed by silence.
+ */
 export interface ConsumeExpectation {
 	attemptId: string;
-	actionId?: string;
-	operation?: string;
-	argumentDigest?: string;
+	/** Field 4a — REQUIRED. */
+	actionId: string;
+	/** Field 2 — REQUIRED. */
+	operation: string;
+	/** Field 3 — REQUIRED. */
+	argumentDigest: string;
 	/** The declared consequence the receipt must have observed. */
 	path?: string;
 	sha256?: string;
@@ -351,17 +364,29 @@ export class EffectReceiptStore {
 			}
 			return { ok: false, code: "no_receipt", detail: "no receipt was minted for this attempt: no effect can be credited" };
 		}
-		// Field 1 + 4 + 2 + 3 binding.
+		// Field 1 + 4 + 2 + 3 binding. The three identity bindings are REQUIRED:
+		// a caller that omits one is refused (`binding_incomplete`) instead of
+		// silently having that conjunct skipped.
+		const missing = (["actionId", "operation", "argumentDigest"] as const).filter(
+			(key) => typeof expect[key] !== "string" || expect[key].length === 0,
+		);
+		if (missing.length > 0) {
+			return {
+				ok: false,
+				code: "binding_incomplete",
+				detail: `the consume expectation omits required binding field(s): ${missing.join(", ")}`,
+			};
+		}
 		if (receipt.attemptId !== expect.attemptId) {
 			return { ok: false, code: "attempt_mismatch", detail: `receipt is bound to attempt ${receipt.attemptId}, not ${expect.attemptId}` };
 		}
-		if (expect.actionId !== undefined && receipt.actionId !== expect.actionId) {
+		if (receipt.actionId !== expect.actionId) {
 			return { ok: false, code: "action_mismatch", detail: `receipt action ${receipt.actionId} != ${expect.actionId}` };
 		}
-		if (expect.operation !== undefined && receipt.operation !== expect.operation) {
+		if (receipt.operation !== expect.operation) {
 			return { ok: false, code: "operation_mismatch", detail: `receipt operation ${receipt.operation} != ${expect.operation}` };
 		}
-		if (expect.argumentDigest !== undefined && receipt.argumentDigest !== expect.argumentDigest) {
+		if (receipt.argumentDigest !== expect.argumentDigest) {
 			return { ok: false, code: "argument_mismatch", detail: "receipt argument digest does not match the authorized arguments" };
 		}
 		// Field 6 binding: the receipt must have observed the declared consequence.

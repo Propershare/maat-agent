@@ -594,24 +594,36 @@ export interface PilotEffectVerificationBinding {
 	operation?: string;
 	/** The authorized argument digest the receipt must match (field 3). */
 	argumentDigest?: string;
+	/**
+	 * Which component produced the effect. `governed_write` (the runtime performed
+	 * the write) is receipt-established and can be credited. `supervised_effect`
+	 * (an uninstrumented command the runtime merely watched) is OBSERVATION-ONLY
+	 * and is never credited — see `verifyPilotEffect`.
+	 */
+	producer?: ReceiptProducer;
 }
 
 /**
- * Mint one attempt-bound receipt when — and only when — the declared consequence
- * is objectively established. This is the establishing evidence of the effect;
+ * Mint one attempt-bound receipt when — and only when — the runtime's own
+ * execution evidence establishes the effect. This is the establishing evidence;
  * filesystem state is thereafter corroboration only.
  *
- * Establishment is producer-dependent:
- *   - `governed_write`: the governed write itself placed and re-observed the
- *     bytes (the composition only reaches here when the write path proved it), so
- *     a receipt is minted for the effect it performed.
- *   - `supervised_effect`: an effect performed by an uninstrumented process. A
- *     receipt is minted only when the post-state actually CHANGED from the
- *     attempt's captured baseline — a handler that wrote nothing (or found the
- *     artifact already there) gets no receipt and can never be credited.
+ * A receipt may be minted ONLY for a producer whose write the runtime itself
+ * performed:
+ *   - `governed_write`: the governed write placed the bytes and re-observed
+ *     them (the composition only reaches here when the write path proved it).
+ *   - `supervised_effect`: REFUSED. The runtime did not perform this write; it
+ *     watched an uninstrumented command run. Nothing on this host can attribute a
+ *     byte on disk to that command rather than to any other writer — identical
+ *     bytes written by a foreign process inside the same window are
+ *     indistinguishable, by construction. Minting here would launder that
+ *     ambiguity into authenticity, so this function returns `undefined` and the
+ *     supervised effect can never be credited. Its honest verdict is
+ *     `uncertain:effect_observation_only` (see `verifyPilotEffect`).
  *
  * A handler's return value / exit code / stdout never mints a receipt: only an
- * independently observed consequence does.
+ * independently observed consequence does, and only for a write the runtime
+ * performed.
  */
 export function establishEffectReceipt(
 	store: EffectReceiptStore,
@@ -629,7 +641,12 @@ export function establishEffectReceipt(
 		producer: ReceiptProducer;
 	},
 ): AttemptReceipt | undefined {
-	const { intent, defaults = {}, preState, producer } = options;
+	const { intent, defaults = {}, producer } = options;
+	// A supervised effect has NO establishing evidence the runtime owns: it only
+	// observed an uninstrumented command. No receipt is minted, ever — see the
+	// function contract above. (Kept as an explicit refusal rather than relying on
+	// the caller: any future call site is fail-closed by construction.)
+	if (producer === "supervised_effect") return undefined;
 	const expectedSha = intent.sha256?.toLowerCase() ?? (intent.content !== undefined ? sha256Text(intent.content) : undefined);
 	const expectedUid =
 		intent.ownerUid ??
@@ -640,9 +657,6 @@ export function establishEffectReceipt(
 	// The declared consequence must hold NOW, independently observed — a handler
 	// that merely claims success mints nothing.
 	if (!observation.verified) return undefined;
-	// A supervised effect credits only a real change from the attempt's baseline.
-	// (A governed write performs and re-observes its own bytes — no such gate.)
-	if (producer === "supervised_effect" && unchanged(preState, observation.facts)) return undefined;
 	const consequence: ObservedConsequence = {
 		path: intent.path,
 		exists: observation.facts.exists === true,
@@ -730,10 +744,52 @@ export function verifyPilotEffect(
 		if (expectedUid === undefined) {
 			return verdict("unverified", "no_owner_commitment", "no owner commitment declared: external success cannot be established");
 		}
+		// ── SUPERVISED EFFECTS ARE OBSERVATION-ONLY ──────────────────────────
+		// The runtime did not perform this write: it watched an uninstrumented
+		// command. Bytes on disk cannot be attributed to that command rather than
+		// to any other writer — identical bytes from a foreign process inside the
+		// same window are indistinguishable by construction. There is therefore no
+		// establishing evidence, no receipt is minted for such an attempt, and no
+		// credit is EVER given. The store is not consulted at all (a receipt found
+		// here could only come from somewhere other than this attempt's own
+		// execution, and consuming it would burn it for nothing).
+		//
+		// A POSITIVE control is retained: if the declared consequence does NOT hold,
+		// that is a lawful NEGATIVE (the effect provably did not land), not an
+		// ambiguity. Only a present-and-matching artifact is unattributable.
+		if (binding.producer === "supervised_effect") {
+			checks.producer = "supervised_effect";
+			checks.attribution = "observation_only";
+			checks.attempt_receipt = "not_applicable:observation_only";
+			if (!observation.verified) {
+				checks.declared_consequence = observation.facts.exists ? "mismatch" : "absent";
+				return verdict(
+					"unverified",
+					observation.facts.exists ? "declared_consequence_mismatch" : "declared_consequence_absent",
+					observation.detail,
+				);
+			}
+			checks.declared_consequence = "ok";
+			return verdict(
+				"uncertain",
+				"effect_observation_only",
+				"the declared consequence is observed on disk, but the runtime only supervised an uninstrumented command: the write cannot be attributed to this attempt (a foreign writer is indistinguishable), so the effect is never credited",
+			);
+		}
 		// (R1) Authentic receipt + attempt/action/operation/argument binding + DURABLE
 		// single-use consumption. The consume marker is fsynced BEFORE this call
 		// returns, so a crash at the durability boundary can only leave the effect
 		// UNCREDITED. Field 5 (executionOutcome) is never consulted here.
+		// Every identity binding is REQUIRED: a caller that omits one cannot have
+		// its receipt matched at all, so it is a refusal to credit — never a
+		// silently skipped conjunct (the store enforces the same rule).
+		if (binding.actionId === undefined || binding.operation === undefined || binding.argumentDigest === undefined) {
+			return verdict(
+				"unverified",
+				"binding_incomplete",
+				"the verification binding omits the attempt's action/operation/argument digest: no receipt can be matched, so nothing is credited",
+			);
+		}
 		const consumed = binding.receiptStore.consume({
 			expect: {
 				attemptId: binding.attemptId as string,
@@ -783,31 +839,19 @@ export function verifyPilotEffect(
 				"the current post-state does not match the independently observed consequence the receipt recorded",
 			);
 		}
-		// (R4) Producer-dependent extra corroboration.
-		//   governed_write: the performing component proved the write; no timing gate.
-		//   supervised_effect: an uninstrumented process — require a real change from
-		//   the attempt baseline, inode-local ordering (so a back-dated artifact can
-		//   never be attributed to this attempt) and quiescence (an actively writing
-		//   third process is never credited).
-		if (consumed.receipt?.producer === "supervised_effect") {
-			if (unchanged(pre, observation.facts)) {
-				checks.state_change = "none";
-				return verdict(
-					"unverified",
-					"preexisting_artifact",
-					"the declared consequence already held before the attempt and the path did not change: no effect of this attempt was observed",
-				);
-			}
-			checks.state_change = "changed";
-			const transition = inodeLocalTransition(pre, observation.facts);
-			checks.inode_local_transition = transition.ok ? transition.basis : transition.code;
-			if (!transition.ok) return verdict("uncertain", transition.code, transition.detail);
-			const quiescent = quiescenceVerdict(intent.path, observation.facts);
-			checks.quiescence = quiescent.ok ? "ok" : quiescent.code;
-			if (!quiescent.ok) return verdict("uncertain", quiescent.code, quiescent.detail);
-		} else {
-			checks.producer = "governed_write";
+		// (R4) Producer check. Only a governed write reaches here: the performing
+		// component proved the write, so no timing gate runs on its path. A
+		// supervised effect never gets this far — it was refused above.
+		if (consumed.receipt?.producer !== "governed_write") {
+			// A receipt whose producer is not the runtime itself is not establishing
+			// evidence of a governed write; refuse to credit rather than guess.
+			return verdict(
+				"uncertain",
+				"producer_not_attributable",
+				`the consumed receipt names producer ${consumed.receipt?.producer ?? "?"}, which does not establish that the runtime performed this write`,
+			);
 		}
+		checks.producer = "governed_write";
 		checks.capture_sequence = "receipt-bound"; // no process counter gates a receipt
 		return {
 			verified: true,

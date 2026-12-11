@@ -72,11 +72,12 @@ import {
 	GovernedDelegationDispatcher,
 } from "./delegation.js";
 import { type BrokerClient, GovernedActionService } from "./governed-actions.js";
-import { EffectReceiptStore } from "./attempt-receipts.js";
+import { EffectReceiptStore, type ReceiptProducer } from "./attempt-receipts.js";
 import {
 	captureFilesystemPreState,
 	describePilotConsequence,
 	establishEffectReceipt,
+	observeFilesystemEffect,
 	type PilotEffectIntent,
 	type PilotEffectPreState,
 	sha256Text,
@@ -909,6 +910,13 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 	// holds the same EOJ. The indirection is deliberate: composition is the only
 	// place both exist, and neither exposes the other to a caller.
 	let reconciler: Reconciler | undefined;
+	// What each attempt DECLARED it would do. Kept so the composition can compare
+	// a reconciliation finding against direct observation: a supervised effect is
+	// never credited, so "closed as absent" would otherwise be reachable for an
+	// attempt whose declared bytes are demonstrably on disk — and closing a
+	// present effect as absent re-opens the identity for a second execution.
+	const declaredConsequences = new Map<string, PilotEffectIntent>();
+	const effectOwnerDefaults = { ownerUid: options.effectOwner?.uid, ownerName: options.effectOwner?.name };
 	const reconciliationOptions = options.reconciliation;
 	const outcomeJournal = new ExecutionOutcomeJournal({
 		path: `${stateRoot}/journals/stage2c-eoj.jsonl`,
@@ -982,6 +990,30 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 		const performReconcile = async (request: PilotReconcileRequest): Promise<PilotReconcileResult> => {
 			if (!trusted.isAllowlisted(reconciliationOptions.reconcilerId)) {
 				return { ok: false, stage: "composition", message: "reconciler_id_not_allowlisted" };
+			}
+			// ABSENCE IS CHECKED AGAINST THE DISK, NOT ONLY THE ATTESTATION.
+			//
+			// Under the observation-only correction a supervised effect is never
+			// credited, so its attempt legitimately ends `uncertain` instead of
+			// `succeeded`. That makes `effect_confirmed_absent -> resolve_absent`
+			// reachable for an attempt whose declared bytes ARE on disk (a trusted
+			// reconciler can attest absence; nothing in the journal layer can see
+			// the file). Closing such an identity as absent would permit a retry of
+			// an effect that already landed — a double execution created by the
+			// very uncertainty the correction introduced. The composition is the one
+			// component that holds both the declaration and the filesystem, so it
+			// refuses here: a present declared consequence contradicts an absence
+			// finding, and no reconciliation is written.
+			if (request.finding === "effect_confirmed_absent") {
+				const declared = declaredConsequences.get(request.attemptId);
+				if (declared && observeFilesystemEffect(declared, effectOwnerDefaults).verified) {
+					return {
+						ok: false,
+						stage: "composition",
+						message:
+							"effect_observed_present: the declared consequence holds on disk, so an absence finding is contradicted and the identity is not closed as absent",
+					};
+				}
 			}
 			const terminalClass = AUTHORIZATION_TERMINAL_CLASS[request.authorization];
 			const written = await trusted.reconcile({
@@ -1765,6 +1797,14 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 			});
 			const receiptOperation = `tool.${request.toolName}`;
 			const receiptArgumentDigest = request.binding.argumentHash;
+			// WHO PERFORMED THE EFFECT. Only a governed write is performed by the
+			// runtime; every other consequential tool is an uninstrumented command the
+			// runtime merely supervises. That distinction — not a filesystem heuristic
+			// — decides whether the effect can ever be credited.
+			const receiptProducer: ReceiptProducer = request.toolName === "write_file" ? "governed_write" : "supervised_effect";
+			// Remember what THIS attempt declared, so a later reconciliation can be
+			// checked against the disk instead of trusted blind (see performReconcile).
+			declaredConsequences.set(attemptId, effectIntent);
 			// The verify closure is MEMOIZED for this request: the Stage 2C layer calls
 			// it once (the success gate) and the composition calls it again to export
 			// the observed facts. The receipt is single-use, so both calls must observe
@@ -1785,6 +1825,7 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 						receiptStore: attemptReceiptStore,
 						operation: receiptOperation,
 						argumentDigest: receiptArgumentDigest,
+						producer: receiptProducer,
 					});
 				} catch {
 					oracleMemo = {
@@ -1892,21 +1933,24 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 				// ESTABLISHING EVIDENCE (attempt-bound receipt). Only reached when the
 				// handler COMPLETED (a refusal threw above), and minted only when the
 				// declared consequence is independently observed (a handler asserting
-				// success mints nothing). The receipt — not a timestamp — is what
-				// verification will consume.
-				establishEffectReceipt(attemptReceiptStore, {
-					intent: effectIntent,
-					defaults: ownerDefaults,
-					preState,
-					attemptId,
-					actionId: request.actionId,
-					executorId: options.actorId,
-					operation: receiptOperation,
-					argumentDigest: receiptArgumentDigest,
-					executionOutcome:
-						(result.result as { status?: unknown } | undefined)?.status === "written" ? "written" : "completed",
-					producer: request.toolName === "write_file" ? "governed_write" : "supervised_effect",
-				});
+				// success mints nothing) AND the runtime itself performed the write.
+				// A supervised command's effect has no establishing evidence the
+				// runtime owns, so no receipt is requested for it at all.
+				if (receiptProducer === "governed_write") {
+					establishEffectReceipt(attemptReceiptStore, {
+						intent: effectIntent,
+						defaults: ownerDefaults,
+						preState,
+						attemptId,
+						actionId: request.actionId,
+						executorId: options.actorId,
+						operation: receiptOperation,
+						argumentDigest: receiptArgumentDigest,
+						executionOutcome:
+							(result.result as { status?: unknown } | undefined)?.status === "written" ? "written" : "completed",
+						producer: receiptProducer,
+					});
+				}
 				return result;
 			});
 
