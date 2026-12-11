@@ -121,6 +121,7 @@ main() {
 	prime_agent_snapshot_shell_config
 	install_prime_agent_package "$tarball_path"
 	prime_agent_verify_shell_config
+	prime_agent_write_install_state
 	rm -rf "$download_dir"
 	prime_agent_download_dir=
 
@@ -1751,6 +1752,36 @@ prime_agent_verify_shell_config() {
 		printf '  No installer step may modify shell configuration; this is a defect, not a feature.\n' >&2
 		exit 4
 	fi
+}
+
+prime_agent_install_state_dir() {
+	prefix=$(npm prefix -g 2>/dev/null || true)
+	if [ -z "$prefix" ]; then
+		prefix="${npm_config_prefix:-}"
+	fi
+	[ -n "$prefix" ] || return 1
+	printf '%s/share/maat' "$prefix"
+}
+
+prime_agent_write_install_state() {
+	state_dir=$(prime_agent_install_state_dir) || {
+		printf '\n\033[2m  note: could not locate the npm prefix; installation mode not recorded.\033[0m\n'
+		return 0
+	}
+	if [ "$prime_agent_containment" = skip ]; then
+		containment_state="DEGRADED: containment not provisioned"
+	else
+		containment_state="REQUIRED: prerequisites verified; provisioning must be completed by root"
+	fi
+	mkdir -p "$state_dir" 2>/dev/null || return 0
+	{
+		printf 'version=%s\n' "$version"
+		printf 'containment=%s\n' "$containment_state"
+		printf 'shell_config=unmodified\n'
+		printf 'installed_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+	} >"$state_dir/install-state.txt" 2>/dev/null || return 0
+	printf '\n\033[2m  installation mode recorded: %s\033[0m\n' "$containment_state"
+	printf '\033[2m  %s/install-state.txt\033[0m\n' "$state_dir"
 }
 
 main "$@"
