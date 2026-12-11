@@ -864,6 +864,9 @@ function appendStatusLine(path: string, line: string): void {
  * Verdict:
  *   - the record cannot be read → REFUSE (cannot prove the effect did not land)
  *   - the record is unparseable / self-contradictory → REFUSE (ambiguity)
+ *   - the record names no authorization for this attempt → REFUSE (the
+ *     declaration history for it cannot be established: line lost, rotated,
+ *     truncated or never written — an empty log proves nothing either)
  *   - an authorization is recorded but names no resolvable consequence → REFUSE
  *   - more than one distinct consequence is declared for the attempt → REFUSE
  *   - an authorization is recorded but no post-execution observation exists →
@@ -939,7 +942,55 @@ function observationShowsLanded(record: Record<string, unknown>, declared: Pilot
 	return actual === intended;
 }
 
+/**
+ * Does the durable status log carry ANY record naming this attempt?
+ *
+ * Used ONLY to decide whether the fence must be consulted: an attempt this
+ * composition durably authorized is always named here (the pre-execution line
+ * is written before release), so a `false` answer means "no durable evidence
+ * this attempt ever existed" and the outcome journal's own `not_uncertain`
+ * check refuses the request. An unreadable or ambiguous log answers `true` so
+ * the fence itself refuses (fail closed) rather than being skipped.
+ */
+function durableStatusNamesAttempt(statusLogPath: string, attemptId: string): boolean {
+	let raw: string;
+	try {
+		raw = readFileSync(statusLogPath, "utf8");
+	} catch {
+		return true;
+	}
+	for (const line of raw.split("\n")) {
+		const trimmed = line.trim();
+		if (!trimmed) continue;
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(trimmed);
+		} catch {
+			return true;
+		}
+		const record = asPlainRecord(parsed);
+		if (!record) return true;
+		if (record.attemptId === attemptId) return true;
+	}
+	return false;
+}
+
+/**
+ * Fence telemetry (process-local, informational ONLY — no decision depends on
+ * it). `consulted` lets a test assert that reconciliation actually REACHED the
+ * durable fence, so the fence can never silently become dead code again.
+ */
+export const durableAbsenceFenceTelemetry = { consulted: 0, refused: 0, accepted: 0 };
+
 export function durableAbsenceFence(options: PilotDurableAbsenceFenceOptions): PilotDurableAbsenceVerdict {
+	durableAbsenceFenceTelemetry.consulted += 1;
+	const verdict = evaluateDurableAbsenceFence(options);
+	if (verdict.ok) durableAbsenceFenceTelemetry.accepted += 1;
+	else durableAbsenceFenceTelemetry.refused += 1;
+	return verdict;
+}
+
+function evaluateDurableAbsenceFence(options: PilotDurableAbsenceFenceOptions): PilotDurableAbsenceVerdict {
 	const { statusLogPath, attemptId, ownerDefaults = {} } = options;
 	const refuse = (code: string, detail: string): PilotDurableAbsenceVerdict => ({ ok: false, code, detail });
 
@@ -993,11 +1044,16 @@ export function durableAbsenceFence(options: PilotDurableAbsenceFenceOptions): P
 				(record.attemptId === undefined && typeof record.actionId === "string" && legacyActionIds.has(record.actionId))),
 	);
 	if (authorizations.length === 0) {
-		// Nothing durable says this attempt declared a consequence. The identity
-		// was never released by this composition (or the record predates it), so
-		// the fence has no declaration to defend and stays out of the way; the
-		// reconciler's own eligibility checks still decide the finding.
-		return { ok: true, basis: "no durable pre-execution authorization declares a consequence for this attempt" };
+		// Nothing durable says this attempt declared a consequence — and an
+		// ABSENCE of a declaration is not a declaration of absence. A line that
+		// was lost, rotated, truncated or never written produces exactly this
+		// view, so the fence cannot tell "declared nothing" from "declaration
+		// gone": it fails closed. (An attempt that never existed is refused by
+		// the outcome journal's own `not_uncertain` check, which runs first.)
+		return refuse(
+			"durable_authorization_missing",
+			"no durable pre-execution authorization names this attempt: the declaration history for it cannot be established (line absent, lost, rotated or truncated), so an absence finding is refused",
+		);
 	}
 
 	const declarations: PilotDeclaredConsequence[] = [];
@@ -1250,7 +1306,7 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 			if (!trusted.isAllowlisted(reconciliationOptions.reconcilerId)) {
 				return { ok: false, stage: "composition", message: "reconciler_id_not_allowlisted" };
 			}
-			// ABSENCE IS CHECKED AGAINST THE DISK, NOT ONLY THE ATTESTATION.
+			// ABSENCE IS DECIDED FROM DURABLE EVIDENCE — NEVER FROM MEMORY.
 			//
 			// Under the observation-only correction a supervised effect is never
 			// credited, so its attempt legitimately ends `uncertain` instead of
@@ -1259,11 +1315,52 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 			// reconciler can attest absence; nothing in the journal layer can see
 			// the file). Closing such an identity as absent would permit a retry of
 			// an effect that already landed — a double execution created by the
-			// very uncertainty the correction introduced. The composition is the one
-			// component that holds both the declaration and the filesystem, so it
-			// refuses here: a present declared consequence contradicts an absence
-			// finding, and no reconciliation is written.
+			// very uncertainty the correction introduced.
+			//
+			// The first version of this guard read an in-process Map, which is
+			// EMPTY in a process that restarted: the fence was correct as a
+			// function and absent as a system. Every absence decision now consults
+			// the durable declaration source (`durableAbsenceFence`) and fails
+			// closed whenever that source cannot prove absence. The in-memory map
+			// remains only as a same-process fast path AFTER the durable check.
 			if (request.finding === "effect_confirmed_absent") {
+				// The fence is consulted whenever the request could actually close
+				// something (an uncertain attempt) OR whenever durable evidence
+				// proves this composition released this attempt (it is named in the
+				// pre-execution log). Only an attempt that is BOTH unknown to the
+				// outcome journal AND absent from the durable log skips the fence —
+				// and the journal then refuses it (`not_uncertain`), so no absence
+				// decision is ever reached without durable evidence.
+				let prior: EojRecord[] = [];
+				try {
+					prior = await outcomeJournal.outcomesFor(request.logicalIdentity);
+				} catch {
+					return {
+						ok: false,
+						stage: "composition",
+						message:
+							"durable_evidence_unavailable: this attempt's durable outcomes could not be read, so an absence finding cannot be checked and is refused",
+					};
+				}
+				const minePrior = prior.filter((record) => (record as { attemptId?: string }).attemptId === request.attemptId);
+				const reconcilable =
+					minePrior.some((record) => record.kind === "attempt_uncertain") &&
+					!minePrior.some((record) => record.kind === "attempt_succeeded" || record.kind === "reconciled");
+				if (reconcilable || durableStatusNamesAttempt(statusLogPath, request.attemptId)) {
+					const verdict = durableAbsenceFence({
+						statusLogPath,
+						attemptId: request.attemptId,
+						ownerDefaults: effectOwnerDefaults,
+						...(declaredConsequences.get(request.attemptId)
+							? { inProcessDeclaration: declaredConsequences.get(request.attemptId) }
+							: {}),
+					});
+					if (!verdict.ok) {
+						return { ok: false, stage: "composition", message: `${verdict.code}: ${verdict.detail}` };
+					}
+				}
+				// FAST PATH ONLY (never authority): a consequence this SAME process
+				// remembers and can still observe contradicts the finding outright.
 				const declared = declaredConsequences.get(request.attemptId);
 				if (declared && observeFilesystemEffect(declared, effectOwnerDefaults).verified) {
 					return {
@@ -2030,11 +2127,42 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 					: {}),
 				intendedConsequence,
 			};
-			// Durable proof that authorization EXISTED BEFORE the effect could run.
+			// The Stage 2C attempt identity is minted HERE — before the durable
+			// line is written and before any release claim or handler invocation —
+			// so the line can NAME the attempt and the consequence it declares.
+			// A crash or restart after this point cannot erase the declaration:
+			// the absence fence answers from this line alone, in any later
+			// process, without composition memory (which is empty after restart).
+			const attemptId = `attempt:${request.binding.actionId}:${randomBytes(6).toString("hex")}`;
+			// The DECLARED CONSEQUENCE in durable form: path + content commitment
+			// (sha256, and the byte count the declaration fixed) + required owner.
+			// Nothing here is a placeholder: `path` is mandatory for an intent, and
+			// sha256 is always derivable from a declared content commitment.
+			const declaredConsequence: PilotDeclaredConsequence = {
+				path: effectIntent.path,
+				...(effectIntent.sha256 !== undefined || effectIntent.content !== undefined
+					? { sha256: effectIntent.sha256 ?? sha256Text(effectIntent.content ?? "") }
+					: {}),
+				...(effectIntent.content !== undefined ? { bytes: Buffer.byteLength(effectIntent.content, "utf8") } : {}),
+				// The owner the declaration expects, resolved the SAME way the oracle
+				// resolves it (declared intent first, then the trusted owner default)
+				// so the durable line is self-describing rather than leaving the
+				// fence to guess from process options in a later process.
+				...((effectIntent.ownerUid ?? options.effectOwner?.uid) !== undefined
+					? { ownerUid: effectIntent.ownerUid ?? options.effectOwner?.uid }
+					: {}),
+				...((effectIntent.ownerName ?? options.effectOwner?.name)
+					? { ownerName: effectIntent.ownerName ?? options.effectOwner?.name }
+					: {}),
+			};
+			// Durable proof that authorization EXISTED BEFORE the effect could run,
+			// carrying everything the fence needs to reconstruct the declaration.
 			const authorizationLine: PilotPreExecutionAuthorization = {
 				actionId: request.actionId,
 				correlationId: request.correlationId,
 				toolName: request.toolName,
+				attemptId,
+				declaredConsequence,
 				phase: "pre_execution_authorization",
 				status: "authorized",
 				authorization,
@@ -2042,8 +2170,6 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 				modelTextCertified: false,
 			};
 			appendStatusLine(statusLogPath, JSON.stringify(authorizationLine));
-
-			const attemptId = `attempt:${request.binding.actionId}:${randomBytes(6).toString("hex")}`;
 			// CAUSAL BASELINE: captured BEFORE the attempt is released and bound to
 			// THIS attempt/action, so verification can only ever credit a change this
 			// attempt made. A path that already matched and did not change is a

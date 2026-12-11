@@ -104,13 +104,26 @@ function runWorker(dir: string, job: Record<string, unknown>): Promise<WorkerRes
 	});
 }
 
-function seedReceipt(store: EffectReceiptStore, targetPath: string, content: string): string {
+/**
+ * Seed one authentic receipt. Returns the FULL identity, not just the attempt id:
+ * a consume expectation that names only `attemptId` is refused as
+ * `binding_incomplete` (attempt-receipts.ts:370-379 — `actionId`, `operation`
+ * and `argumentDigest` are REQUIRED on the expectation, not optional).
+ */
+function seedReceipt(
+	store: EffectReceiptStore,
+	targetPath: string,
+	content: string,
+): { attemptId: string; actionId: string; operation: string; argumentDigest: string } {
 	const attemptId = `attempt-restart-${Math.random().toString(16).slice(2)}`;
+	const actionId = `action-${Math.random().toString(16).slice(2)}`;
+	const operation = "tool.write_file";
+	const argumentDigest = sha256Text(`{\"path\":\"${targetPath}\",\"content\":\"${content}\"}`);
 	const input: MintReceiptInput = {
 		executorId: `executor-${UID}`,
-		operation: "tool.write_file",
-		argumentDigest: sha256Text(`{\"path\":\"${targetPath}\",\"content\":\"${content}\"}`),
-		actionId: `action-${Math.random().toString(16).slice(2)}`,
+		operation,
+		argumentDigest,
+		actionId,
 		attemptId,
 		executionOutcome: "written",
 		observedConsequence: {
@@ -123,7 +136,7 @@ function seedReceipt(store: EffectReceiptStore, targetPath: string, content: str
 		producer: "governed_write",
 	};
 	store.mint(input);
-	return attemptId;
+	return { attemptId, actionId, operation, argumentDigest };
 }
 
 describe("attempt receipt — replay across process restarts (B14)", () => {
@@ -135,9 +148,13 @@ describe("attempt receipt — replay across process restarts (B14)", () => {
 
 		const store = new EffectReceiptStore({ dir: join(dir, "effect-receipts"), secret: SECRET });
 		store.ensureDir();
-		const attemptId = seedReceipt(store, targetPath, content);
+		const ids = seedReceipt(store, targetPath, content);
+		const attemptId = ids.attemptId;
 		const expectation = {
 			attemptId,
+			actionId: ids.actionId,
+			operation: ids.operation,
+			argumentDigest: ids.argumentDigest,
 			path: targetPath,
 			sha256: sha256Text(content),
 			uid: UID,

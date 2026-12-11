@@ -57,9 +57,31 @@ const capture = oracle as unknown as {
 	verifyPilotEffect: (
 		intent: { path: string; content?: string; sha256?: string; ownerUid?: number },
 		defaults?: { ownerUid?: number; ownerName?: string },
-		binding?: { preState?: PreState; attemptId?: string; actionId?: string },
+		binding?: {
+			preState?: PreState;
+			attemptId?: string;
+			actionId?: string;
+			producer?: "governed_write" | "supervised_effect";
+			legacyObservationOnly?: boolean;
+		},
 	) => Outcome;
 };
+
+/**
+ * The raw, receipt-free observational conjuncts this file probes directly.
+ *
+ * OWNER-RATIFIED CONTRACT (see REGRESSION-CLASSIFICATION-dbcc47d.md): a
+ * verification binding now REQUIRES `producer` (pilot-effect-verification.ts:620;
+ * omitting it is `uncertain:producer_required` at :764-770) and REQUIRES a
+ * `receiptStore` unless the caller opts into the documented TEST-ONLY
+ * `legacyObservationOnly: true` flag (:598-604, :623-642, :775-781).
+ *
+ * That is exactly what this file is: unit tests of the oracle's own conjuncts,
+ * not consequential verifications. The conjuncts are unchanged; only the way
+ * they are reached changed. `producer: "governed_write"` names the shape being
+ * modelled (a write the runtime itself performed, temp-file + atomic rename).
+ */
+const RAW_CONJUNCTS = { producer: "governed_write", legacyObservationOnly: true } as const;
 
 function workdir(tag: string): string {
 	const dir = mkdtempSync(join(tmpdir(), `maat-control-j-${tag}-`));
@@ -109,7 +131,7 @@ describe("CONTROL J MECHANISM — inode-local ordering, attempt binding, monoton
 		const after = statSync(target, { bigint: true });
 		const skewed: PreState = { ...pre, capturedAtNs: (after.mtimeNs + 3_000_000n).toString() };
 
-		const outcome = capture.verifyPilotEffect(intent, { ownerUid: UID }, { preState: skewed, attemptId: "attempt:m1" });
+		const outcome = capture.verifyPilotEffect(intent, { ownerUid: UID }, { ...RAW_CONJUNCTS, preState: skewed, attemptId: "attempt:m1" });
 		evidence("M1_coarse_clock_race", {
 			verified: outcome.verified,
 			outcome: outcome.outcome,
@@ -133,7 +155,7 @@ describe("CONTROL J MECHANISM — inode-local ordering, attempt binding, monoton
 		// In-place, identical bytes, same inode, probably same stamping quantum:
 		// nothing observable distinguishes it from "nothing happened".
 		writeFileSync(target, "m2-bytes", "utf8");
-		const outcome = capture.verifyPilotEffect(intent, { ownerUid: UID }, { preState: pre, attemptId: "attempt:m2" });
+		const outcome = capture.verifyPilotEffect(intent, { ownerUid: UID }, { ...RAW_CONJUNCTS, preState: pre, attemptId: "attempt:m2" });
 		evidence("M2_same_tick_inplace", {
 			verified: outcome.verified,
 			outcome: outcome.outcome,
@@ -152,12 +174,12 @@ describe("CONTROL J MECHANISM — inode-local ordering, attempt binding, monoton
 		writeFileSync(target, "m3-bytes", "utf8");
 		const intent = { path: target, content: "m3-bytes", ownerUid: UID };
 
-		const noBaseline = capture.verifyPilotEffect(intent, { ownerUid: UID }, { attemptId: "attempt:m3" });
+		const noBaseline = capture.verifyPilotEffect(intent, { ownerUid: UID }, { ...RAW_CONJUNCTS, attemptId: "attempt:m3" });
 		const pre = captureOrThrow(intent, { attemptId: "attempt:m3" });
 		writeFileSync(target, "m3-bytes-changed", "utf8");
-		const foreign = capture.verifyPilotEffect(intent, { ownerUid: UID }, { preState: pre, attemptId: "attempt:someone-else" });
+		const foreign = capture.verifyPilotEffect(intent, { ownerUid: UID }, { ...RAW_CONJUNCTS, preState: pre, attemptId: "attempt:someone-else" });
 		const unnamed: PreState = { ...pre, attemptId: undefined };
-		const unbound = capture.verifyPilotEffect(intent, { ownerUid: UID }, { preState: unnamed, attemptId: "attempt:m3" });
+		const unbound = capture.verifyPilotEffect(intent, { ownerUid: UID }, { ...RAW_CONJUNCTS, preState: unnamed, attemptId: "attempt:m3" });
 
 		evidence("M3_binding_required", {
 			noBaseline: { verified: noBaseline.verified, code: noBaseline.code, outcome: noBaseline.outcome },
@@ -189,7 +211,7 @@ describe("CONTROL J MECHANISM — inode-local ordering, attempt binding, monoton
 		writeFileSync(target, "m4-bytes", "utf8");
 		// A "baseline" that claims a sequence AFTER the observation cannot precede it.
 		const future: PreState = { ...pre, captureSeq: "999999999999" };
-		const outcome = capture.verifyPilotEffect(intent, { ownerUid: UID }, { preState: future, attemptId: "attempt:m4" });
+		const outcome = capture.verifyPilotEffect(intent, { ownerUid: UID }, { ...RAW_CONJUNCTS, preState: future, attemptId: "attempt:m4" });
 		evidence("M4_sequence_violation", { verified: outcome.verified, code: outcome.code, outcome: outcome.outcome });
 		expect(outcome.verified).toBe(false);
 		expect(outcome.code).toBe("capture_sequence_violation");
@@ -202,14 +224,14 @@ describe("CONTROL J MECHANISM — inode-local ordering, attempt binding, monoton
 		const pre5 = captureOrThrow(intent5, { attemptId: "attempt:m5" });
 		expect(pre5.exists).toBe(false);
 		writeFileSync(created, "m5-bytes", "utf8");
-		const createdOutcome = capture.verifyPilotEffect(intent5, { ownerUid: UID }, { preState: pre5, attemptId: "attempt:m5" });
+		const createdOutcome = capture.verifyPilotEffect(intent5, { ownerUid: UID }, { ...RAW_CONJUNCTS, preState: pre5, attemptId: "attempt:m5" });
 
 		const stale = join(dir, "m6-stale.txt");
 		writeFileSync(stale, "m6-bytes", "utf8");
 		const intent6 = { path: stale, content: "m6-bytes", ownerUid: UID };
 		const pre6 = captureOrThrow(intent6, { attemptId: "attempt:m6" });
 		// Nothing is written: the artifact that "matches" predates the attempt.
-		const staleOutcome = capture.verifyPilotEffect(intent6, { ownerUid: UID }, { preState: pre6, attemptId: "attempt:m6" });
+		const staleOutcome = capture.verifyPilotEffect(intent6, { ownerUid: UID }, { ...RAW_CONJUNCTS, preState: pre6, attemptId: "attempt:m6" });
 
 		evidence("M5_M6_creation_and_stale", {
 			creation: { verified: createdOutcome.verified, code: createdOutcome.code, checks: checksOf(createdOutcome) },
@@ -228,7 +250,7 @@ describe("CONTROL J MECHANISM — inode-local ordering, attempt binding, monoton
 		const pre = captureOrThrow(intent, { attemptId: "attempt:m7" });
 		await new Promise((resolve) => setTimeout(resolve, 50));
 		writeFileSync(target, "m7-bytes", "utf8");
-		const outcome = capture.verifyPilotEffect(intent, { ownerUid: UID }, { preState: pre, attemptId: "attempt:m7" });
+		const outcome = capture.verifyPilotEffect(intent, { ownerUid: UID }, { ...RAW_CONJUNCTS, preState: pre, attemptId: "attempt:m7" });
 		evidence("M7_inplace_advance", {
 			verified: outcome.verified,
 			code: outcome.code,
@@ -248,7 +270,7 @@ describe("CONTROL J MECHANISM — inode-local ordering, attempt binding, monoton
 		writeFileSync(target, "m8-bytes", "utf8");
 		const ancient = new Date("2001-01-01T00:00:00Z");
 		utimesSync(target, ancient, ancient);
-		const outcome = capture.verifyPilotEffect(intent, { ownerUid: UID }, { preState: pre, attemptId: "attempt:m8" });
+		const outcome = capture.verifyPilotEffect(intent, { ownerUid: UID }, { ...RAW_CONJUNCTS, preState: pre, attemptId: "attempt:m8" });
 		evidence("M8_backdated", {
 			verified: outcome.verified,
 			code: outcome.code,

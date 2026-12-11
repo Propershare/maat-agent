@@ -17,14 +17,30 @@
  * Dispositions:
  *   B5  ELIMINATED (governed_write)  — identical in-place rewrite now verifies.
  *   B6  ELIMINATED (governed_write)  — a back-dated creation mints no receipt.
- *   B7  ELIMINATED (governed_write) / IRREDUCIBLE (supervised window)
- *   B8  ELIMINATED (governed_write: no probe) / SAFE UNCERTAINTY (supervised)
+ *   B7  ELIMINATED (governed_write) / NEVER CREDITED (supervised window)
+ *   B8  ELIMINATED (governed_write: no probe) / NEVER CREDITED (supervised)
  *   B9  ELIMINATED                   — receipt verdict ignores the process counter.
- *   B10 ELIMINATED (governed_write) / SAFE UNCERTAINTY (supervised same-tick)
+ *   B10 ELIMINATED (governed_write) / NEVER CREDITED (supervised same-tick)
  *   B14 ELIMINATED                   — durable single-use marker, not caller rotation.
+ *
+ * OWNER-RATIFIED (observation-only) CONTRACT — see REGRESSION-CLASSIFICATION-dbcc47d.md:
+ *   "Distinguish command execution status from independently verified effects. Bash
+ *    remains operational. A successful command exit may establish process completion,
+ *    but cannot alone establish causal responsibility for an external effect.
+ *    Supervised observations must never be laundered into verified receipts.
+ *    Governed native writes retain their attempt-bound verification authority."
+ *
+ * Two consequences this file asserts:
+ *   1. `producer` is REQUIRED on every verification binding (no default, no
+ *      inference): omitting it is `uncertain:producer_required`, never a governed
+ *      write. The receipt-free observational conjuncts are reachable ONLY through
+ *      the documented test-only `legacyObservationOnly: true` flag.
+ *   2. A `supervised_effect` producer mints NO receipt and is NEVER credited
+ *      (`uncertain:effect_observation_only`). The old "IRREDUCIBLE supervised
+ *      credit" disposition is gone by construction, not by relaxing a control.
  */
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -103,7 +119,13 @@ function mint(
 	});
 }
 
-function verifyReceipt(store: EffectReceiptStore, intent: PilotEffectIntent, pre: PilotEffectPreState, id: Ids) {
+function verifyReceipt(
+	store: EffectReceiptStore,
+	intent: PilotEffectIntent,
+	pre: PilotEffectPreState,
+	id: Ids,
+	producer: "governed_write" | "supervised_effect",
+) {
 	return verifyPilotEffect(intent, { ownerUid: UID }, {
 		preState: pre,
 		attemptId: id.attemptId,
@@ -111,11 +133,30 @@ function verifyReceipt(store: EffectReceiptStore, intent: PilotEffectIntent, pre
 		receiptStore: store,
 		operation: id.operation,
 		argumentDigest: id.argumentDigest,
+		// `producer` is REQUIRED on every binding (pilot-effect-verification.ts:620,
+		// `producer_required` at :764-770). Omitting it used to read as "not
+		// supervised_effect", i.e. as a governed write, and credited a receipt any
+		// component could have minted. Owning the field explicitly is the point.
+		producer,
 	});
 }
 
+/**
+ * FAIL-BEFORE reference: the raw, receipt-free observational conjuncts.
+ *
+ * Reachable ONLY through the documented test-only flag (`legacyObservationOnly`)
+ * and only with an explicit `producer` (pilot-effect-verification.ts:598-604,
+ * :623-642, :764-781). Without both, the call is refused before any conjunct
+ * runs, which is why this helper — not the assertions — had to change.
+ */
 function verifyLegacy(intent: PilotEffectIntent, pre: PilotEffectPreState, id: Ids) {
-	return verifyPilotEffect(intent, { ownerUid: UID }, { preState: pre, attemptId: id.attemptId, actionId: id.actionId });
+	return verifyPilotEffect(intent, { ownerUid: UID }, {
+		preState: pre,
+		attemptId: id.attemptId,
+		actionId: id.actionId,
+		producer: "governed_write",
+		legacyObservationOnly: true,
+	});
 }
 
 function checksOf(outcome: ReturnType<typeof verifyPilotEffect>): Record<string, string> {
@@ -143,7 +184,7 @@ describe("B5 — same-tick identical in-place rewrite (ELIMINATED for governed_w
 		// governed write is credited without depending on any timing transition.
 		const store = newStore(dir);
 		mint(store, intent, pre, id, "governed_write");
-		const receipt = verifyReceipt(store, intent, pre, id);
+		const receipt = verifyReceipt(store, intent, pre, id, "governed_write");
 		expect(receipt.verified).toBe(true);
 		expect(receipt.outcome).toBe("verified");
 	});
@@ -171,7 +212,7 @@ describe("B6 — back-dated creation (ELIMINATED for governed_write)", () => {
 		// PASS-AFTER: this attempt performed no governed write, so no receipt was
 		// minted (and the foreign writer cannot mint one — it lacks the secret).
 		const store = newStore(dir);
-		const receipt = verifyReceipt(store, intent, pre, id);
+		const receipt = verifyReceipt(store, intent, pre, id, "governed_write");
 		expect(receipt.verified).toBe(false);
 		expect(receipt.code).toBe("no_attempt_receipt");
 	});
@@ -189,12 +230,12 @@ describe("B7 — foreign writer inside the observation window", () => {
 		writeFileSync(path, content, "utf8"); // foreign writer lands the declared bytes
 		const store = newStore(dir);
 		// No governed write ran for THIS attempt → nothing was minted.
-		const receipt = verifyReceipt(store, intent, pre, id);
+		const receipt = verifyReceipt(store, intent, pre, id, "governed_write");
 		expect(receipt.verified).toBe(false);
 		expect(receipt.code).toBe("no_attempt_receipt");
 	});
 
-	it("supervised_effect: a foreign artifact inside the window is IRREDUCIBLE here (documented)", () => {
+	it("supervised_effect: a foreign artifact inside the window is NEVER CREDITED (observation-only)", () => {
 		const dir = freshDir("b7-sv");
 		const path = join(dir, "target.txt");
 		const content = "supervised effect window\n";
@@ -203,15 +244,28 @@ describe("B7 — foreign writer inside the observation window", () => {
 		const pre = captureFilesystemPreState(intent, { attemptId: id.attemptId, actionId: id.actionId });
 		writeFileSync(path, content, "utf8"); // indistinguishable from the supervised process writing it
 		const store = newStore(dir);
-		// A supervised producer observes a real change from an absent baseline and
-		// mints; verification credits it. No mechanism on this host can tell an
-		// uninstrumented supervised effect from a foreign writer that landed the same
-		// bytes in the same window — hence IRREDUCIBLE, and asserted as such rather
-		// than claimed eliminated.
+		// OWNER-RATIFIED observation-only contract: the runtime did not perform this
+		// write, it merely WATCHED an uninstrumented command. Nothing establishes
+		// that this command rather than a foreign writer landed these bytes, so
+		// `establishEffectReceipt` refuses to mint for a supervised producer
+		// (pilot-effect-verification.ts:687) and verification answers
+		// `uncertain:effect_observation_only` (:822-840) — never credit.
+		// The former "IRREDUCIBLE supervised credit" is gone by construction.
 		const minted = mint(store, intent, pre, id, "supervised_effect");
-		expect(minted).toBeDefined();
-		const receipt = verifyReceipt(store, intent, pre, id);
-		expect(receipt.verified).toBe(true);
+		expect(minted).toBeUndefined();
+		const receipt = verifyReceipt(store, intent, pre, id, "supervised_effect");
+		expect(receipt.verified).toBe(false);
+		expect(receipt.outcome).toBe("uncertain");
+		expect(receipt.code).toBe("effect_observation_only");
+		expect(checksOf(receipt).attribution).toBe("observation_only");
+
+		// Independently of the declared producer, nothing was minted for this
+		// attempt: a caller that mislabels the effect a `governed_write` is refused
+		// too — there is no receipt to consume (`no_attempt_receipt`). The two
+		// producers cannot be swapped to launder the same observation.
+		const asGoverned = verifyReceipt(store, intent, pre, id, "governed_write");
+		expect(asGoverned.verified).toBe(false);
+		expect(asGoverned.code).toBe("no_attempt_receipt");
 	});
 });
 
@@ -227,7 +281,7 @@ describe("B8 — the quiescence probe on a busy path", () => {
 		const pre = captureFilesystemPreState(intent, { attemptId: id.attemptId, actionId: id.actionId });
 		const store = newStore(dir);
 		mint(store, intent, pre, id, "governed_write");
-		const receipt = verifyReceipt(store, intent, pre, id);
+		const receipt = verifyReceipt(store, intent, pre, id, "governed_write");
 		expect(receipt.verified).toBe(true);
 		const checks = checksOf(receipt);
 		// The busy-path false-uncertain cannot arise because the probe does not exist
@@ -236,16 +290,22 @@ describe("B8 — the quiescence probe on a busy path", () => {
 		expect(checks.producer).toBe("governed_write");
 	});
 
-	it("supervised_effect still probes for quiescence and yields uncertain:concurrent_modification under churn (SAFE UNCERTAINTY)", async () => {
+	it("supervised_effect under an active writer is NEVER CREDITED (observation-only)", async () => {
 		const dir = freshDir("b8-sv");
 		const path = join(dir, "target.txt");
 		const content = "supervised effect under load\n";
 		writeFileSync(path, content, "utf8");
 		const intent = intentFor(path, content);
 
-		// A real child rewrites the SAME bytes continuously via atomic rename, so the
-		// inode/mtime/ctime churn during the 6 ms probe while a reader always sees
-		// the complete declared content (never a partial write).
+		// A real child rewrites the SAME bytes continuously via atomic rename, so a
+		// reader always sees the complete declared content (never a partial write).
+		//
+		// OWNER-RATIFIED observation-only contract: a supervised effect is
+		// unattributable whether the path is busy or quiet — there is no inode/mtime
+		// probe and no receipt to race. This pins the invariant the old quiescence
+		// test protected (a busy path is NEVER credited) and additionally asserts
+		// that the single-process "quiet control" cannot be credited either: the
+		// refusal does not depend on load.
 		//
 		// READY HANDSHAKE: the child announces liveness (job.readyPath) only AFTER
 		// its first COMPLETE churn cycle. Without it the loop below races tsx
@@ -292,49 +352,47 @@ describe("B8 — the quiescence probe on a busy path", () => {
 			}
 
 			const store = newStore(dir);
-			let concurrent = 0;
-			let sawGate = false;
+			let observationOnly = 0;
 			let credited = 0;
+			let minted = 0;
 			let attempts = 0;
-			// Why a histogram: a probe that never reaches the quiescence gate is
-			// indistinguishable from a missing gate. Recording every outcome code
-			// makes the difference visible in the failure message.
+			// Histogram: a supervised path that never yields ANY verdict would be
+			// indistinguishable from a path that was never exercised, so every
+			// outcome code is recorded and printed in the failure message.
 			const codes: Record<string, number> = {};
 			const note = (code: string): void => {
 				codes[code] = (codes[code] ?? 0) + 1;
 			};
 			// Keep probing while the writer is demonstrably alive: on a loaded host
 			// the child can be descheduled between the pre-state capture and the
-			// mint (no observed change -> no receipt), so a fixed iteration count
-			// can measure the scheduler instead of the gate.
+			// observation, so a fixed iteration count can measure the scheduler
+			// instead of the producer rule.
 			const probeDeadline = Date.now() + 20_000;
 			while (attempts < 64 && Date.now() < probeDeadline) {
 				if (exited) break; // the writer finished its own budget: a quiet path proves nothing here
 				const id = ids(`b8sv-${attempts}`);
 				const pre = captureFilesystemPreState(intent, { attemptId: id.attemptId, actionId: id.actionId });
-				const minted = mint(store, intent, pre, id, "supervised_effect");
-				if (!minted) {
-					note("mint:none");
-					continue; // no observed change at mint: no receipt, nothing to verify
-				}
+				// A supervised producer NEVER mints — under load or not.
+				if (mint(store, intent, pre, id, "supervised_effect")) minted += 1;
 				attempts += 1;
-				const outcome = verifyReceipt(store, intent, pre, id);
+				const outcome = verifyReceipt(store, intent, pre, id, "supervised_effect");
 				note(outcome.verified ? "verified" : (outcome.code ?? "unknown"));
-				const checks = checksOf(outcome);
-				if (checks.quiescence !== undefined) sawGate = true;
-				if (outcome.code === "concurrent_modification") concurrent += 1;
 				if (outcome.verified) credited += 1;
-				if (attempts >= 16 && sawGate && concurrent > 0) break;
+				if (outcome.code === "effect_observation_only") observationOnly += 1;
 			}
-			// The gate exists on the supervised path and, under an active writer,
-			// produces the fail-safe uncertainty — a busy path is NEVER credited.
-			expect(sawGate, `quiescence gate never reached; outcomes=${JSON.stringify(codes)}`).toBe(true);
-			expect(concurrent, `no concurrent_modification; outcomes=${JSON.stringify(codes)}`).toBeGreaterThan(0);
+			// A busy path is NEVER credited, and no supervised receipt ever exists.
+			expect(minted, `supervised receipts minted: ${minted}`).toBe(0);
 			expect(credited, `a busy path was credited; outcomes=${JSON.stringify(codes)}`).toBe(0);
+			// The attempts really ran against a live writer: at least one plainly
+			// observed the declared bytes and answered observation-only.
+			expect(observationOnly, `no effect_observation_only; outcomes=${JSON.stringify(codes)}`).toBeGreaterThan(0);
+			// Execution status is still observable: the declared bytes are on disk.
+			expect(readFileSync(path, "utf8")).toBe(content);
 
-			// CONTROL: the same supervised accounting on the now-quiet path DOES
-			// verify. This proves the refusal above is caused by the concurrent
-			// writer and not by a branch that can never credit anything.
+			// CONTROL: with the churn process stopped the SAME supervised accounting
+			// on a QUIET path is still never credited. The refusal is caused by the
+			// producer, not by the concurrent writer — so it cannot be argued away as
+			// a race artefact.
 			churn.kill("SIGKILL");
 			await onExit;
 			const quietId = ids("b8sv-quiet");
@@ -345,11 +403,12 @@ describe("B8 — the quiescence probe on a busy path", () => {
 			const tmpQuiet = `${path}.quiet.${process.pid}`;
 			writeFileSync(tmpQuiet, content, "utf8"); // one supervised write, no churn
 			renameSync(tmpQuiet, path);
-			const quietMinted = mint(store, intent, quietPre, quietId, "supervised_effect");
-			expect(quietMinted).toBeDefined();
-			const quiet = verifyReceipt(store, intent, quietPre, quietId);
-			expect(quiet.verified).toBe(true);
-			expect(checksOf(quiet).quiescence).toBe("ok");
+			expect(mint(store, intent, quietPre, quietId, "supervised_effect")).toBeUndefined();
+			const quiet = verifyReceipt(store, intent, quietPre, quietId, "supervised_effect");
+			expect(quiet.verified).toBe(false);
+			expect(quiet.outcome).toBe("uncertain");
+			expect(quiet.code).toBe("effect_observation_only");
+			expect(readFileSync(path, "utf8")).toBe(content);
 		} finally {
 			churn.kill("SIGKILL");
 		}
@@ -382,7 +441,7 @@ describe("B9 — captureSeq assumes one executor process (ELIMINATED)", () => {
 		// authenticated receipt is process-independent.
 		const store = newStore(dir);
 		mint(store, intent, foreignPre, id, "governed_write");
-		const receipt = verifyReceipt(store, intent, foreignPre, id);
+		const receipt = verifyReceipt(store, intent, foreignPre, id, "governed_write");
 		expect(receipt.verified).toBe(true);
 		expect(checksOf(receipt).capture_sequence).toBe("receipt-bound");
 	});
@@ -418,12 +477,12 @@ describe("B10 — same-inode same-tick different bytes", () => {
 		};
 		const store = newStore(dir);
 		mint(store, intent, pre, id, "governed_write");
-		const receipt = verifyReceipt(store, intent, pre, id);
+		const receipt = verifyReceipt(store, intent, pre, id, "governed_write");
 		expect(receipt.verified).toBe(true);
 		expect(checksOf(receipt).inode_local_transition).toBeUndefined();
 	});
 
-	it("supervised_effect still depends on the inode transition -> uncertain:no_inode_transition (SAFE UNCERTAINTY)", () => {
+	it("supervised_effect with no inode transition is NEVER CREDITED (observation-only)", () => {
 		const dir = freshDir("b10-sv");
 		const path = join(dir, "target.txt");
 		const content = "supervised, same tick\n";
@@ -447,12 +506,23 @@ describe("B10 — same-inode same-tick different bytes", () => {
 			actionId: id.actionId,
 		};
 		const store = newStore(dir);
-		const minted = mint(store, intent, pre, id, "supervised_effect");
-		expect(minted).toBeDefined();
-		const receipt = verifyReceipt(store, intent, pre, id);
+		// OWNER-RATIFIED observation-only contract. The old expectation here —
+		// "supervised_effect still depends on the inode transition ->
+		// uncertain:no_inode_transition" — described a CREDITING path whose refusal
+		// hung on a timing conjunct. That conjunct is no longer consulted for a
+		// supervised producer: it never mints (pilot-effect-verification.ts:687) and
+		// is never credited (:822-840). The invariant that mattered — a same-tick
+		// same-inode observation must never be certified as this attempt's effect —
+		// is preserved and strengthened: it is refused without any timing evidence
+		// being examined at all.
+		expect(mint(store, intent, pre, id, "supervised_effect")).toBeUndefined();
+		const receipt = verifyReceipt(store, intent, pre, id, "supervised_effect");
 		expect(receipt.verified).toBe(false);
 		expect(receipt.outcome).toBe("uncertain");
-		expect(receipt.code).toBe("no_inode_transition");
+		expect(receipt.code).toBe("effect_observation_only");
+		// The declared bytes ARE on disk — execution happened; only attribution is
+		// refused. That separation is the ratified distinction.
+		expect(readFileSync(path, "utf8")).toBe(content);
 	});
 });
 
@@ -480,9 +550,9 @@ describe("B14 — replay protection lives in the mechanism, not the caller (ELIM
 		// no matter what the caller does.
 		const store = newStore(dir);
 		mint(store, intent, pre, id, "governed_write");
-		const first = verifyReceipt(store, intent, pre, id);
+		const first = verifyReceipt(store, intent, pre, id, "governed_write");
 		expect(first.verified).toBe(true);
-		const second = verifyReceipt(store, intent, pre, id);
+		const second = verifyReceipt(store, intent, pre, id, "governed_write");
 		expect(second.verified).toBe(false);
 		expect(second.code).toBe("receipt_replayed");
 	});

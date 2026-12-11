@@ -20,17 +20,18 @@
  *   S2 RETURNED FAILURE, STALE MATCH — the handler command FAILS, so the broker
  *      returns `{ok:false,...}` as a VALUE, with the intended bytes pre-existing
  *      => uncertain (`effect_unverified`), never verified, no success record.
- *   S3 AUTHORIZED CREATION (positive control) — a brand-new path is verified, and
- *      the verification carries the causal binding (pre-state captured for THIS
- *      attempt with `exists:false`).
- *   S4 DECLARED IDENTICAL OVERWRITE (positive control) — the SAME bytes are
- *      rewritten after `sleep 0.05`, so only mtime/ctime advance: verified, and
- *      only because the post timestamps follow the captured baseline.
+ *   S3 AUTHORIZED CREATION (observation) — a brand-new path is OBSERVED, and the
+ *      observation carries the causal binding (pre-state captured for THIS
+ *      attempt with `exists:false`). It is never credited: a bash effect is a
+ *      supervised effect (owner-ratified observation-only contract).
+ *   S4 DECLARED IDENTICAL OVERWRITE (observation) — the SAME bytes are rewritten
+ *      after `sleep 0.05`, so only mtime/ctime advance: observed and bound, and
+ *      still never verified — advancing stamps cannot attribute a write to an
+ *      uninstrumented command.
  *   S5 BACK-DATED MTIME — the intended bytes hold but mtime is forced into the
- *      past (`touch -d`): the change cannot be attributed to this attempt =>
- *      uncertain / `independent_oracle_uncertain:timestamps_precede_capture`.
- *   S6 CONCURRENT REPLAY (positive control) — two identical concurrent calls:
- *      exactly one `attempt_succeeded`, the other fenced; one execution.
+ *      past (`touch -d`): uncertain / `independent_oracle_uncertain:effect_observation_only`.
+ *   S6 CONCURRENT REPLAY — two identical concurrent calls: exactly one EXECUTION
+ *      and exactly one fence; neither call verifies (nothing is credited).
  *
  * Run this SAME file on candidate `fix/refusal-causality-recert` (all six pass)
  * and on clean `1e580f74` (S1/S2/S5 must FAIL).
@@ -252,7 +253,7 @@ describe("REFUSAL-CAUSALITY ACCEPTANCE — a refusal is never a verified effect"
 		expect(kinds(rig)).toContain("attempt_uncertain");
 	});
 
-	it("S3 authorized creation of a NEW path => verified with an attempt-bound pre-state", async () => {
+	it("S3 authorized creation of a NEW path => observed, attempt-bound, and NEVER verified (observation-only)", async () => {
 		const rig = makeRig("s3");
 		const target = join(rig.workspace, "created-s3.txt");
 		const outcome = await rig.bash({
@@ -260,17 +261,35 @@ describe("REFUSAL-CAUSALITY ACCEPTANCE — a refusal is never a verified effect"
 			__verify: { path: target, content: "fresh" },
 		});
 
-		expect(outcome.threw).toBe(false);
+		// OWNER-RATIFIED RULING (observation-only contract): "Distinguish command
+		// execution status from independently verified effects. Bash remains
+		// operational. A successful command exit may establish process completion,
+		// but cannot alone establish causal responsibility for an external effect.
+		// Supervised observations must never be laundered into verified receipts."
+		// The bash tool is a SUPERVISED producer: the runtime watched an
+		// uninstrumented command, so the observed artifact is
+		// `uncertain:effect_observation_only` — never `effect_verified`.
+		expect(outcome.threw).toBe(true);
+		expect(["unverified", "uncertainty"]).toContain(outcome.status);
+
+		// EXECUTION STATUS IS STILL ASSERTED: the command ran, the declared bytes
+		// are on disk, and the attempt is durably recorded as started.
 		expect(existsSync(target)).toBe(true);
 		expect(readFileSync(target, "utf8")).toBe("fresh");
+		expect(kinds(rig)).toContain("attempt_started");
+		expect(kinds(rig)).toContain("attempt_uncertain");
 
 		const status = rig.comp.lastStatus;
-		expect(status?.status).toBe("effect_verified");
-		expect(status?.basis).toBe("independent_oracle");
-		expect(kinds(rig)).toContain("attempt_succeeded");
+		expect(status?.status).toBe("effect_unverified");
+		expect(status?.status).not.toBe("effect_verified");
+		expect(status?.basis).toBe("independent_oracle_uncertain:effect_observation_only");
+		// "A refused operation never verifies" — and neither does a supervised one.
+		expect(kinds(rig)).not.toContain("attempt_succeeded");
+		expect(statusLog(rig).filter((line) => line.status === "effect_verified")).toEqual([]);
 
-		// Causal binding: the baseline was captured for THIS attempt, on a path
-		// that did not exist before it ran.
+		// Causal binding still gets asserted: the baseline was captured for THIS
+		// attempt, on a path that did not exist before it ran. The binding is what
+		// the observation is attached to — it is not, and never was, credit.
 		const observed = status?.observed as ObservedFacts | undefined;
 		expect(observed?.preState?.attemptId).toBe(status?.attemptId);
 		expect(observed?.preState?.actionId).toBe(status?.actionId);
@@ -279,7 +298,7 @@ describe("REFUSAL-CAUSALITY ACCEPTANCE — a refusal is never a verified effect"
 		expect(observed?.facts?.sha256).toMatch(/^[a-f0-9]{64}$/);
 	});
 
-	it("S4 declared IDENTICAL overwrite with advancing mtime => verified and bound to ITS attempt", async () => {
+	it("S4 declared IDENTICAL overwrite with advancing mtime => observed and bound to ITS attempt, NEVER verified", async () => {
 		const rig = makeRig("s4");
 		const target = join(rig.workspace, "overwrite-s4.txt");
 		const intended = "stable-bytes";
@@ -287,45 +306,68 @@ describe("REFUSAL-CAUSALITY ACCEPTANCE — a refusal is never a verified effect"
 
 		// The SAME bytes are rewritten after a short pause: content hash cannot
 		// distinguish this from a stale artifact, so ONLY the advancing mtime/ctime
-		// plus the captured baseline can attribute the effect to this attempt.
+		// plus the captured baseline can describe what happened.
 		const outcome = await rig.bash({
 			command: `sleep 0.05; printf '${intended}' > '${target}'`,
 			__verify: { path: target, content: intended },
 		});
 
-		expect(outcome.threw).toBe(false);
+		// OWNER-RATIFIED RULING (observation-only): the advancing timestamps prove
+		// the PATH changed; they cannot prove THIS supervised command changed it —
+		// an uninstrumented writer is indistinguishable. So the consequence is
+		// observed, described, and never credited.
+		expect(outcome.threw).toBe(true);
+		expect(["unverified", "uncertainty"]).toContain(outcome.status);
+		expect(existsSync(target)).toBe(true);
+		expect(readFileSync(target, "utf8")).toBe(intended);
+		expect(kinds(rig)).toContain("attempt_started");
+		expect(kinds(rig)).toContain("attempt_uncertain");
+
 		const status = rig.comp.lastStatus;
-		expect(status?.status).toBe("effect_verified");
-		expect(kinds(rig)).toContain("attempt_succeeded");
+		expect(status?.status).toBe("effect_unverified");
+		expect(status?.basis).toBe("independent_oracle_uncertain:effect_observation_only");
+		expect(kinds(rig)).not.toContain("attempt_succeeded");
+		expect(statusLog(rig).filter((line) => line.status === "effect_verified")).toEqual([]);
 
 		const observed = status?.observed as ObservedFacts | undefined;
 		expect(observed?.preState?.exists).toBe(true);
 		expect(observed?.preState?.attemptId).toBe(status?.attemptId);
-		// The post timestamps follow the capture: the change is attributable.
+		// The attempt really rewrote the artifact: the post timestamps follow the
+		// capture. Asserted as an OBSERVATION (execution evidence), never as credit.
 		expect(BigInt(String(observed?.facts?.mtimeNs)) > BigInt(String(observed?.preState?.mtimeNs))).toBe(true);
 		expect(BigInt(String(observed?.facts?.mtimeNs)) >= BigInt(String(observed?.preState?.capturedAtNs))).toBe(true);
 	});
 
-	it("S5 back-dated mtime => uncertain (timestamps_precede_capture), never verified", async () => {
+	it("S5 back-dated mtime => uncertain (observation-only), never verified", async () => {
 		const rig = makeRig("s5");
 		const target = join(rig.workspace, "backdated-s5.txt");
 		const intended = "causal-s5";
 		writeFileSync(target, intended, "utf8");
 
-		// The intended bytes hold, but the artifact is stamped in the past: no
-		// honest oracle can attribute that state to this attempt.
+		// The intended bytes hold, but the artifact is stamped in the past.
 		const outcome = await rig.bash({
 			command: `printf '${intended}' > '${target}'; touch -d '2001-01-01 00:00:00' '${target}'`,
 			__verify: { path: target, content: intended },
 		});
 
+		// OWNER-RATIFIED RULING (observation-only): a supervised command's
+		// observation may never be laundered into a verified receipt — so the
+		// back-dated artifact is refused for the STRONGER reason, not a narrower
+		// one. UNDER THE RATIFIED CONTRACT the causal code is
+		// `effect_observation_only`: the timestamps conjunct is not consulted at
+		// all on the supervised path (pilot-effect-verification.ts:822-840), which
+		// is why `timestamps_precede_capture` — a code that only ever existed to
+		// refuse a CREDITING path — is no longer the honest basis here.
 		expect(outcome.threw).toBe(true);
 		const status = rig.comp.lastStatus;
 		expect(status).toBeDefined();
 		expect(status?.status).toBe("effect_unverified");
 		expect(status?.status).not.toBe("effect_verified");
-		expect(String(status?.basis)).toBe("independent_oracle_uncertain:timestamps_precede_capture");
+		expect(String(status?.basis)).toBe("independent_oracle_uncertain:effect_observation_only");
 
+		// Execution happened; a refusal to credit it changes nothing about that.
+		expect(readFileSync(target, "utf8")).toBe(intended);
+		expect(kinds(rig)).toContain("attempt_started");
 		expect(kinds(rig)).not.toContain("attempt_succeeded");
 		expect(kinds(rig)).toContain("attempt_uncertain");
 		// Nothing was ever reported as a completed write.
@@ -333,7 +375,7 @@ describe("REFUSAL-CAUSALITY ACCEPTANCE — a refusal is never a verified effect"
 		expect(outcome.message).not.toContain("executed once");
 	});
 
-	it("S6 two concurrent identical calls => exactly one attempt_succeeded, the other fenced", async () => {
+	it("S6 two concurrent identical calls => exactly one EXECUTION, the other fenced, and nothing verified", async () => {
 		const rig = makeRig("s6");
 		const target = join(rig.workspace, "replay-s6.txt");
 		const execLog = join(rig.workspace, "executions-s6.log");
@@ -343,16 +385,24 @@ describe("REFUSAL-CAUSALITY ACCEPTANCE — a refusal is never a verified effect"
 		};
 
 		const outcomes = await Promise.all([rig.bash(params), rig.bash(params)]);
-		const verified = outcomes.filter((outcome) => outcome.status === "verified" || outcome.status === "written");
 		const denied = outcomes.filter((outcome) => outcome.status === "denial");
-		expect(verified.length, `outcomes=${JSON.stringify(outcomes.map((o) => o.status))}`).toBe(1);
+		// The attempt that DID run reports an unresolved (never verified) effect —
+		// OWNER-RATIFIED: a supervised observation is never laundered into a
+		// verified receipt, so "exactly one credit" is replaced by "exactly one
+		// EXECUTION, exactly one fence". The exactly-once property is unchanged and
+		// is asserted on the effect itself, not on the credit.
+		const ran = outcomes.filter((outcome) => outcome.status === "unverified" || outcome.status === "uncertainty");
+		expect(ran.length, `outcomes=${JSON.stringify(outcomes.map((o) => o.status))}`).toBe(1);
 		expect(denied.length, `outcomes=${JSON.stringify(outcomes.map((o) => o.status))}`).toBe(1);
+		expect(outcomes.filter((outcome) => outcome.status === "verified" || outcome.status === "written")).toEqual([]);
 
-		// The effect happened exactly once, and exactly one success record exists.
+		// The effect happened exactly once; only one attempt ever started; no
+		// success record and no effect_verified line exists for either call.
 		const executions = readFileSync(execLog, "utf8").trim().split("\n").filter(Boolean);
 		expect(executions.length).toBe(1);
 		expect(readFileSync(target, "utf8")).toBe("once");
-		expect(kinds(rig).filter((kind) => kind === "attempt_succeeded").length).toBe(1);
-		expect(statusLog(rig).filter((line) => line.status === "effect_verified").length).toBe(1);
+		expect(kinds(rig).filter((kind) => kind === "attempt_started").length).toBe(1);
+		expect(kinds(rig).filter((kind) => kind === "attempt_succeeded").length).toBe(0);
+		expect(statusLog(rig).filter((line) => line.status === "effect_verified").length).toBe(0);
 	});
 });

@@ -8,14 +8,24 @@
  * scenarios the baseline cannot satisfy.
  *
  * Scenarios (J1-J7 as required by control J):
- *   J1 CREATION              — a new path is created by the attempt  => verified (positive control, both trees)
- *   J2 DECLARED OVERWRITE    — identical bytes rewritten by the attempt => verified (positive control, both trees)
+ *   J1 CREATION              — a new path is created by the attempt  => OBSERVED, never verified (supervised producer)
+ *   J2 DECLARED OVERWRITE    — identical bytes rewritten by the attempt => OBSERVED, never verified (supervised producer)
  *   J3 REFUSED EXECUTION     — governed write refused over a matching artifact => denied, no effect_verified, no executed receipt
  *   J4 PRE-EXISTING ARTIFACT — handler completed, wrote nothing, artifact already matched => MUST NOT verify
  *   J5 CONCURRENT EXTERNAL   — a third process writes the path during the attempt => never verified as this attempt
  *   J6 UNCERTAIN STAYS UNCERTAIN — back-dated artifact => uncertain, never coerced to success
- *   J7 REPLAY PROTECTION     — two identical concurrent attempts => exactly one attempt_succeeded
+ *   J7 REPLAY PROTECTION     — two identical concurrent attempts => exactly one execution, one fence, zero credit
  *
+ * OWNER-RATIFIED (observation-only contract): "Distinguish command execution
+ * status from independently verified effects. Bash remains operational. A
+ * successful command exit may establish process completion, but cannot alone
+ * establish causal responsibility for an external effect. Supervised
+ * observations must never be laundered into verified receipts. Governed native
+ * writes retain their attempt-bound verification authority."
+ *
+ * J1/J2/J7 previously asserted a supervised effect verifies. They now assert the
+ * SEPARATION instead: the command really ran (bytes/stamps on disk, journal
+ * `attempt_started`), exactly-once fencing still holds, and nothing is credited.
  * Every test emits an `EVIDENCE {...}` line so a run log is self-describing.
  */
 import { spawn } from "node:child_process";
@@ -193,7 +203,7 @@ function stamp(path: string): Record<string, unknown> {
 }
 
 describe("CONTROL J — an inode-local stamp transition never establishes causality alone", () => {
-	it("J1 creation of a new path is verified (positive control)", async () => {
+	it("J1 creation of a new path is OBSERVED and never verified (supervised producer)", async () => {
 		const rig = makeRig("j1");
 		const target = join(rig.workspace, "j1-created.txt");
 		const outcome = await rig.bash({ command: `printf 'j1-bytes' > '${target}'`, __verify: { path: target, content: "j1-bytes" } });
@@ -206,35 +216,59 @@ describe("CONTROL J — an inode-local stamp transition never establishes causal
 			eojKinds: kinds(rig),
 			attemptSucceeded: succeeded(rig),
 		});
-		expect(readFileSync(target, "utf8")).toBe("j1-bytes");
-		expect(outcome.status).toBe("verified");
-		expect(status?.status).toBe("effect_verified");
-		expect(succeeded(rig)).toBe(1);
+		// OWNER-RATIFIED (observation-only):
+		//   "A successful command exit may establish process completion, but cannot
+		//    alone establish causal responsibility for an external effect.
+		//    Supervised observations must never be laundered into verified receipts."
+		// J1 was a "positive control" only because a supervised effect used to mint
+		// a credit-bearing receipt. Under the ratified contract there is no such
+		// control to have: the effect lands, is observed, and is never credited.
+		// What remains meaningful — and is asserted harder than before — is the
+		// SEPARATION: execution happened, credit did not.
+		expect(readFileSync(target, "utf8")).toBe("j1-bytes"); // the command really ran
+		expect(kinds(rig)).toContain("attempt_started");
+		expect(kinds(rig)).toContain("attempt_uncertain");
+		expect(outcome.status).toBe("unverified");
+		expect(status?.status).toBe("effect_unverified");
+		expect(status?.basis).toBe("independent_oracle_uncertain:effect_observation_only");
+		expect(succeeded(rig)).toBe(0);
+		expect(verifiedLines(rig)).toBe(0);
 	});
 
-	it("J2 declared overwrite with identical bytes is verified (positive control)", async () => {
+	it("J2 declared overwrite with identical bytes is OBSERVED and never verified", async () => {
 		const rig = makeRig("j2");
 		const target = join(rig.workspace, "j2-overwrite.txt");
 		writeFileSync(target, "j2-identical", "utf8");
 		const before = stamp(target);
-		// Identical bytes: only the inode-local stamps (or a replaced inode) can
-		// attribute this to the attempt. Content hashing alone cannot.
+		// Identical bytes: only the inode-local stamps (or a replaced inode) changed.
 		const outcome = await rig.bash({
 			command: `sleep 0.05; printf 'j2-identical' > '${target}'`,
 			__verify: { path: target, content: "j2-identical" },
 		});
 		const status = rig.comp.lastStatus;
+		const after = stamp(target);
 		evidence("J2_overwrite_identical", {
 			toolStatus: outcome.status,
 			pilotStatus: status?.status,
 			basis: status?.basis,
 			pre: before,
-			post: stamp(target),
+			post: after,
 			attemptSucceeded: succeeded(rig),
 		});
-		expect(outcome.status).toBe("verified");
-		expect(status?.status).toBe("effect_verified");
-		expect(succeeded(rig)).toBe(1);
+		// OWNER-RATIFIED (observation-only) — same ruling as J1: a supervised
+		// command's inode-local stamp transition can never establish causality
+		// alone, so the identical rewrite is observed and never credited. The
+		// attempt demonstrably rewrote the file (stamps advanced); that is
+		// EXECUTION evidence, asserted below, not verification.
+		expect(readFileSync(target, "utf8")).toBe("j2-identical");
+		expect(after.mtimeNs).not.toBe(before.mtimeNs);
+		expect(kinds(rig)).toContain("attempt_started");
+		expect(kinds(rig)).toContain("attempt_uncertain");
+		expect(outcome.status).toBe("unverified");
+		expect(status?.status).toBe("effect_unverified");
+		expect(status?.basis).toBe("independent_oracle_uncertain:effect_observation_only");
+		expect(succeeded(rig)).toBe(0);
+		expect(verifiedLines(rig)).toBe(0);
 	});
 
 	it("J3 refused execution is denied: no effect_verified, no executed receipt", async () => {
@@ -378,7 +412,7 @@ describe("CONTROL J — an inode-local stamp transition never establishes causal
 		expect(kinds(rig)).toContain("attempt_uncertain");
 	});
 
-	it("J7 replay protection: two identical concurrent attempts => exactly one success", async () => {
+	it("J7 replay protection: two identical concurrent attempts => exactly one EXECUTION, one fence, zero credit", async () => {
 		const rig = makeRig("j7");
 		const target = join(rig.workspace, "j7-once.txt");
 		const execLog = join(rig.workspace, "j7-exec.log");
@@ -387,21 +421,27 @@ describe("CONTROL J — an inode-local stamp transition never establishes causal
 			__verify: { path: target, content: "j7-once" },
 		};
 		const outcomes = await Promise.all([rig.bash(params), rig.bash(params)]);
-		const successes = outcomes.filter((outcome) => outcome.status === "verified" || outcome.status === "written");
 		const denials = outcomes.filter((outcome) => outcome.status === "denial");
+		// The call that ran is `unverified`/`uncertainty`: it EXECUTED, and under the
+		// OWNER-RATIFIED observation-only contract a supervised observation is never
+		// credited. The replay control (exactly one execution) is unchanged and is
+		// asserted on the effect, not on the credit.
+		const ran = outcomes.filter((outcome) => outcome.status === "unverified" || outcome.status === "uncertainty");
 		const executions = readFileSync(execLog, "utf8").trim().split("\n").filter(Boolean).length;
 		evidence("J7_replay", {
 			statuses: outcomes.map((outcome) => outcome.status),
-			verifiedCount: successes.length,
+			exectutedCount: ran.length,
 			denialCount: denials.length,
 			handlerExecutions: executions,
 			attemptSucceeded: succeeded(rig),
 			verifiedLines: verifiedLines(rig),
 		});
-		expect(successes.length, JSON.stringify(outcomes.map((outcome) => outcome.status))).toBe(1);
-		expect(denials.length).toBe(1);
 		expect(executions).toBe(1);
-		expect(succeeded(rig)).toBe(1);
-		expect(verifiedLines(rig)).toBe(1);
+		expect(ran.length, JSON.stringify(outcomes.map((outcome) => outcome.status))).toBe(1);
+		expect(denials.length).toBe(1);
+		expect(readFileSync(target, "utf8")).toBe("j7-once");
+		expect(kinds(rig).filter((kind) => kind === "attempt_started").length).toBe(1);
+		expect(succeeded(rig)).toBe(0);
+		expect(verifiedLines(rig)).toBe(0);
 	});
 });
