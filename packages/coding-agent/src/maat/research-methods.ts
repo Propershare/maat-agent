@@ -41,10 +41,8 @@ export interface PublicationRecord {
 
 export class UnavailableMethodError extends Error {}
 
-// The corpus is referenced, not redistributed, so no host-specific location is compiled in.
-// Deployments must point MAAT_UKMT_CORPUS at their own copy of 25_Research_Template.txt;
-// without it the relative default below is used and methodology loading fails closed.
-const CORPUS_PATH = process.env.MAAT_UKMT_CORPUS ?? "25_Research_Template.txt";
+const CORPUS_PATH =
+	process.env.MAAT_UKMT_CORPUS ?? "/home/suspect/.n8n/maatlangchain/docs/art_of_research/25_Research_Template.txt";
 
 function source(title: string, lineStart: number, lineEnd: number): MethodologySource {
 	return {
