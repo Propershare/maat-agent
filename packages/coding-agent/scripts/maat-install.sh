@@ -4,8 +4,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 DEST="$1"
 if [ -z "$DEST" ]; then DEST="$SCRIPT_DIR/runtime"; fi
 echo "Checking host security capabilities"
-command -v node >/dev/null || { echo "node 22+ required"; exit 1; }
-node -e 'const v=process.versions.node.split(".").map(Number); if(v[0]<22) process.exit(1)' || { echo "node 22+ required"; exit 1; }
+command -v node >/dev/null || { echo "node 22.8+ required"; exit 1; }
+node -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit(major > 22 || (major === 22 && minor >= 8) ? 0 : 1)' || { echo "node 22.8+ required"; exit 1; }
 command -v bwrap >/dev/null || { echo "bubblewrap required"; exit 1; }
 unshare --user --map-root-user true || { echo "unprivileged user namespaces required"; exit 1; }
 mkdir -p "$DEST"
