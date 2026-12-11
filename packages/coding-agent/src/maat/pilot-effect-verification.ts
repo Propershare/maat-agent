@@ -580,28 +580,66 @@ function quiescenceVerdict(
  *
  * When `receiptStore` is supplied the verdict is RECEIPT-DRIVEN: causality is
  * established by an authentic, attempt-bound, durably-consumed receipt minted by
- * the component that performed the effect — not by filesystem timing. Without a
- * store the oracle falls back to the legacy purely-observational path (used by
- * unit tests that exercise the raw conjuncts).
+ * the component that performed the effect — not by filesystem timing.
+ *
+ * WIRING IS NOT OPTIONAL (fail closed). Two omissions used to be silently
+ * harmless, and both were measured defects:
+ *
+ *  - Omitting `receiptStore` took the LEGACY purely-observational path, which
+ *    answered `verified: true` on filesystem timing evidence ALONE — with no
+ *    receipt at all. A non-consequential/legacy call site that forgot the store
+ *    therefore credited an effect whose causation nothing had established.
+ *  - Omitting `producer` fell through to the receipt branch, where "not
+ *    supervised_effect" was treated as "governed write". A caller that simply
+ *    left the field out could consume a receipt minted by ANY component and
+ *    receive credit for it.
+ *
+ * Both are now type-level and runtime refusals:
+ *  - `producer` is REQUIRED on every binding (no default, no inference).
+ *  - `receiptStore` is REQUIRED unless the caller passes the explicit,
+ *    DOCUMENTED TEST-ONLY flag `legacyObservationOnly: true` (unit tests that
+ *    exercise the raw observational conjuncts). Production wiring never sets it;
+ *    `pilot-composition.ts` always supplies a store and a producer, and the
+ *    absence of either yields `receipt_store_required` / `producer_required`
+ *    rather than a silent legacy answer.
  */
-export interface PilotEffectVerificationBinding {
+interface PilotEffectVerificationCommon {
 	preState?: PilotEffectPreState;
 	attemptId?: string;
 	actionId?: string;
-	/** The durable single-use receipt store (production path). */
-	receiptStore?: EffectReceiptStore;
 	/** The specific authorized operation the receipt must name (field 2). */
 	operation?: string;
 	/** The authorized argument digest the receipt must match (field 3). */
 	argumentDigest?: string;
 	/**
-	 * Which component produced the effect. `governed_write` (the runtime performed
-	 * the write) is receipt-established and can be credited. `supervised_effect`
-	 * (an uninstrumented command the runtime merely watched) is OBSERVATION-ONLY
-	 * and is never credited — see `verifyPilotEffect`.
+	 * Which component produced the effect — REQUIRED. `governed_write` (the
+	 * runtime performed the write) is receipt-established and can be credited.
+	 * `supervised_effect` (an uninstrumented command the runtime merely watched)
+	 * is OBSERVATION-ONLY and is never credited — see `verifyPilotEffect`.
 	 */
-	producer?: ReceiptProducer;
+	producer: ReceiptProducer;
 }
+
+export type PilotEffectVerificationBinding = PilotEffectVerificationCommon &
+	(
+		| {
+				/** The durable single-use receipt store (production path). REQUIRED. */
+				receiptStore: EffectReceiptStore;
+				/** Never set alongside a store: the legacy path is test-only. */
+				legacyObservationOnly?: false;
+		  }
+		| {
+				/** Absent ONLY on the documented TEST-ONLY legacy path. */
+				receiptStore?: undefined;
+				/**
+				 * TEST-ONLY. Opts into the legacy, receipt-free observational
+				 * verdict used by the oracle's raw-conjunct unit tests. Production
+				 * wiring never sets it; without it an absent store is refused
+				 * (`receipt_store_required`).
+				 */
+				legacyObservationOnly: true;
+		  }
+	);
 
 /**
  * Mint one attempt-bound receipt when — and only when — the runtime's own
@@ -718,6 +756,29 @@ export function verifyPilotEffect(
 	});
 
 	const pre = binding?.preState;
+	// ── WIRING PRECONDITIONS (fail closed, BEFORE any evidence is examined) ──
+	// A verification that cannot name the producer cannot decide whether an effect
+	// is creditable at all: an omitted producer used to read as "not
+	// supervised_effect", i.e. as a governed write, and credited a receipt that
+	// any component could have minted. Refuse instead.
+	if (!binding || binding.producer === undefined) {
+		return verdict(
+			"uncertain",
+			"producer_required",
+			"the verification binding names no producer: without it the effect cannot be classified as creditable, so nothing is credited",
+		);
+	}
+	// A consequential verification REQUIRES the durable receipt store. Without one
+	// there is no establishing evidence — only filesystem timing, which cannot
+	// attribute a byte to this attempt. The receipt-free observational path exists
+	// solely for the oracle's own unit tests and must be opted into explicitly.
+	if (!binding.receiptStore && binding.legacyObservationOnly !== true) {
+		return verdict(
+			"uncertain",
+			"receipt_store_required",
+			"no receipt store was supplied: a consequential effect cannot be credited without durable attempt-bound evidence (receipt-free verification is test-only)",
+		);
+	}
 	if (!pre) {
 		return verdict(
 			"uncertain",
@@ -730,11 +791,12 @@ export function verifyPilotEffect(
 	checks.attempt_binding = bound.ok ? `ok:${pre.attemptId}` : bound.code;
 	if (!bound.ok) return verdict("uncertain", bound.code, bound.detail);
 
-	// ── RECEIPT-DRIVEN VERIFICATION (production path) ──────────────────────
+	// ── RECEIPT-DRIVEN VERIFICATION (the only production path) ─────────────
 	// Causality is established by an authentic, attempt-bound receipt that was
-	// durably consumed, NOT by filesystem timing. This branch is entered only when
-	// a receipt store is configured; without one the legacy observational conjuncts
-	// below run (unit-test path that exercises the raw checks).
+	// durably consumed, NOT by filesystem timing. Reaching here without a store is
+	// impossible in production: the wiring preconditions above refuse it, and the
+	// receipt-free conjuncts below exist only for the oracle's own unit tests
+	// (binding.legacyObservationOnly === true).
 	if (binding?.receiptStore) {
 		const expectedSha = observation.intendedSha256;
 		const expectedUid = observation.ownerUid;

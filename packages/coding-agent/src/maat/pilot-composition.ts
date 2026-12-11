@@ -149,11 +149,38 @@ export interface PilotPreExecutionAuthorization {
 	actionId: string;
 	correlationId: string;
 	toolName: string;
+	/**
+	 * The Stage 2C attempt this authorization released — written durably BEFORE
+	 * release so an absence finding can be answered from THIS line alone, in any
+	 * later process, without relying on composition memory.
+	 */
+	attemptId?: string;
+	/**
+	 * The exact declared consequence (path + content commitment + owner), recorded
+	 * durably BEFORE release. This is the durable DECLARATION SOURCE the absence
+	 * fence consults: after a restart the composition holds no memory of what an
+	 * attempt declared, and a consequence that landed must never be closed absent.
+	 */
+	declaredConsequence?: PilotDeclaredConsequence;
 	phase: "pre_execution_authorization";
 	status: "authorized";
 	authorization: PilotAuthorization;
 	recordedAt: string;
 	modelTextCertified: false;
+}
+
+/** The declared consequence of one authorized attempt, in durable form. */
+export interface PilotDeclaredConsequence {
+	/** Absolute path whose post-state IS the intended consequence. */
+	path: string;
+	/** sha256 of the intended content (always derivable for a declared intent). */
+	sha256?: string;
+	/** UTF-8 byte count of that content, when the declaration fixed one. */
+	bytes?: number;
+	/** Required owning uid, when the declaration fixed one. */
+	ownerUid?: number;
+	/** Required owning account name, when the declaration fixed one. */
+	ownerName?: string;
 }
 
 /** Authoritative outcome of one pilot execution, exported independently of model text. */
@@ -808,6 +835,234 @@ function appendStatusLine(path: string, line: string): void {
 	}
 }
 
+/**
+ * DURABLE ABSENCE FENCE — the only thing standing between an uncertainty and a
+ * second execution of an effect that already landed.
+ *
+ * Under the observation-only correction a supervised effect is never credited,
+ * so its attempt legitimately ends `uncertain`. A trusted reconciler may then
+ * attest `effect_confirmed_absent` and ask to close the identity as absent —
+ * which re-opens it for a fresh attempt. If the effect DID land, that closure is
+ * a double execution manufactured by the uncertainty itself.
+ *
+ * The first version of this fence compared the finding against composition
+ * MEMORY (`declaredConsequences`, a `Map` built while the attempt ran). That is
+ * a fail-open across a process lifetime: a second composition over the same
+ * state root has an empty map, so it could not tell that the attempt had
+ * declared a consequence at all, and it accepted the absence finding for an
+ * attempt whose declared bytes were provably on disk.
+ *
+ * So the fence consults ONLY durable evidence, in this order:
+ *   1. the durable pre-execution authorization record
+ *      (`<stateRoot>/evidence/pilot-execution-status.jsonl`), which names the
+ *      attempt, its declaration and the exact declared consequence, written
+ *      BEFORE any release claim or handler invocation;
+ *   2. the durable post-execution observation for the same attempt, which
+ *      records what the independent oracle actually saw;
+ *   3. the disk NOW, re-observed against the DURABLE declaration (never memory).
+ *
+ * Verdict:
+ *   - the record cannot be read → REFUSE (cannot prove the effect did not land)
+ *   - the record is unparseable / self-contradictory → REFUSE (ambiguity)
+ *   - an authorization is recorded but names no resolvable consequence → REFUSE
+ *   - more than one distinct consequence is declared for the attempt → REFUSE
+ *   - an authorization is recorded but no post-execution observation exists →
+ *     REFUSE (whether it landed is unknown)
+ *   - any durable observation recorded the declared consequence as landed →
+ *     REFUSE (`effect_observed_landed`), even if the file was deleted since
+ *   - the declared consequence holds on disk NOW → REFUSE
+ *     (`effect_observed_present`)
+ *   - only then: the absence finding is consistent with the durable record.
+ * A genuinely absent attempt whose durable record is readable, complete and
+ * negative is still closable — the fence refuses false absence, not absence.
+ */
+export interface PilotDurableAbsenceFenceOptions {
+	/** Durable status/authorization log for this state root. */
+	statusLogPath: string;
+	/** The attempt the finding names. */
+	attemptId: string;
+	/** Owner defaults the oracle needs to establish the declared consequence. */
+	ownerDefaults?: { ownerUid?: number; ownerName?: string };
+	/** Declaration this process still remembers (same-process corroboration only). */
+	inProcessDeclaration?: PilotEffectIntent;
+}
+
+export type PilotDurableAbsenceVerdict =
+	| { ok: true; basis: string }
+	| { ok: false; code: string; detail: string };
+
+function asPlainRecord(value: unknown): Record<string, unknown> | undefined {
+	return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+}
+
+/** Recover the declared consequence from one durable record (new field, or the write binding). */
+function declaredConsequenceOf(record: Record<string, unknown>): PilotDeclaredConsequence | undefined {
+	const direct = asPlainRecord(record.declaredConsequence);
+	if (direct && typeof direct.path === "string" && direct.path.trim()) {
+		return {
+			path: direct.path,
+			...(typeof direct.sha256 === "string" ? { sha256: direct.sha256 } : {}),
+			...(typeof direct.bytes === "number" ? { bytes: direct.bytes } : {}),
+			...(typeof direct.ownerUid === "number" ? { ownerUid: direct.ownerUid } : {}),
+			...(typeof direct.ownerName === "string" ? { ownerName: direct.ownerName } : {}),
+		};
+	}
+	// Records written before `declaredConsequence` existed still carry the derived
+	// write binding (path + sha256 + bytes + agent), which pins the consequence.
+	const authorization = asPlainRecord(record.authorization);
+	const binding = authorization ? asPlainRecord(authorization.binding) : undefined;
+	if (binding && typeof binding.path === "string" && binding.path.trim()) {
+		return {
+			path: binding.path,
+			...(typeof binding.sha256 === "string" ? { sha256: binding.sha256 } : {}),
+			...(typeof binding.bytes === "number" ? { bytes: binding.bytes } : {}),
+			...(typeof binding.ownerUid === "number" ? { ownerUid: binding.ownerUid } : {}),
+			...(typeof binding.ownerName === "string" ? { ownerName: binding.ownerName } : {}),
+		};
+	}
+	return undefined;
+}
+
+/** Did this durable observation record the declared consequence as LANDED? */
+function observationShowsLanded(record: Record<string, unknown>, declared: PilotDeclaredConsequence): boolean {
+	if (record.status === "effect_verified") return true;
+	const observed = asPlainRecord(record.observed);
+	if (!observed || observed.exists !== true) return false;
+	const observedPath = typeof observed.path === "string" ? observed.path : undefined;
+	if (observedPath !== undefined && observedPath !== declared.path) return false;
+	const facts = asPlainRecord(observed.facts);
+	const actual = facts && typeof facts.sha256 === "string" ? facts.sha256 : undefined;
+	const intended = typeof observed.intendedSha256 === "string" ? observed.intendedSha256 : declared.sha256;
+	// With no content commitment on either side, presence at the declared path is
+	// the only signal there is — fail closed and treat it as landed.
+	if (intended === undefined || actual === undefined) return true;
+	return actual === intended;
+}
+
+export function durableAbsenceFence(options: PilotDurableAbsenceFenceOptions): PilotDurableAbsenceVerdict {
+	const { statusLogPath, attemptId, ownerDefaults = {} } = options;
+	const refuse = (code: string, detail: string): PilotDurableAbsenceVerdict => ({ ok: false, code, detail });
+
+	let raw: string;
+	try {
+		raw = readFileSync(statusLogPath, "utf8");
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		return refuse(
+			"durable_evidence_unavailable",
+			`the durable pre-execution record could not be read (${code ?? "error"}): whether this attempt declared a consequence cannot be established, so an absence finding is refused`,
+		);
+	}
+
+	const records: Record<string, unknown>[] = [];
+	for (const line of raw.split("\n")) {
+		const trimmed = line.trim();
+		if (!trimmed) continue;
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(trimmed);
+		} catch {
+			return refuse(
+				"durable_evidence_ambiguous",
+				"the durable pre-execution record carries a line that cannot be parsed: the declaration history is ambiguous, so an absence finding is refused",
+			);
+		}
+		const record = asPlainRecord(parsed);
+		if (!record) {
+			return refuse(
+				"durable_evidence_ambiguous",
+				"the durable pre-execution record carries a line that is not a record: the declaration history is ambiguous, so an absence finding is refused",
+			);
+		}
+		records.push(record);
+	}
+
+	// Lines written by this correction name the attempt directly. Records from an
+	// older state root do not, so an attempt's OWN post-execution record (which
+	// names both ids) is used to bind its authorization line by action id.
+	const mine = records.filter((record) => record.attemptId === attemptId);
+	const legacyActionIds = new Set(
+		mine
+			.filter((record) => record.phase === undefined && typeof record.actionId === "string")
+			.map((record) => record.actionId as string),
+	);
+	const authorizations = records.filter(
+		(record) =>
+			record.phase === "pre_execution_authorization" &&
+			(record.attemptId === attemptId ||
+				(record.attemptId === undefined && typeof record.actionId === "string" && legacyActionIds.has(record.actionId))),
+	);
+	if (authorizations.length === 0) {
+		// Nothing durable says this attempt declared a consequence. The identity
+		// was never released by this composition (or the record predates it), so
+		// the fence has no declaration to defend and stays out of the way; the
+		// reconciler's own eligibility checks still decide the finding.
+		return { ok: true, basis: "no durable pre-execution authorization declares a consequence for this attempt" };
+	}
+
+	const declarations: PilotDeclaredConsequence[] = [];
+	for (const record of authorizations) {
+		const declared = declaredConsequenceOf(record);
+		if (!declared) {
+			return refuse(
+				"durable_declaration_unresolvable",
+				"a durable pre-execution authorization exists for this attempt but names no resolvable consequence: the declaration is ambiguous, so an absence finding is refused",
+			);
+		}
+		declarations.push(declared);
+	}
+	const distinct = new Map(declarations.map((declared) => [`${declared.path}\u0000${declared.sha256 ?? ""}`, declared]));
+	if (distinct.size > 1) {
+		return refuse(
+			"durable_declaration_ambiguous",
+			"the durable record declares more than one distinct consequence for this attempt: an absence finding cannot be checked against it and is refused",
+		);
+	}
+	const declared = [...distinct.values()][0] as PilotDeclaredConsequence;
+
+	const observations = mine.filter((record) => record.phase === undefined && typeof record.status === "string");
+	if (observations.length === 0) {
+		return refuse(
+			"durable_observation_missing",
+			"an authorization for this attempt is durably recorded but no durable post-execution observation exists: whether the effect landed cannot be established, so an absence finding is refused",
+		);
+	}
+	for (const record of observations) {
+		if (observationShowsLanded(record, declared)) {
+			return refuse(
+				"effect_observed_landed",
+				`the durable record shows the declared consequence ${declared.path} landed for this attempt: an absence finding contradicts it and the identity is not closed as absent`,
+			);
+		}
+	}
+
+	// Re-observe the consequence NOW, against the DURABLE declaration. Disk state
+	// alone never establishes causation, but a declared consequence that holds now
+	// contradicts an absence finding outright.
+	const durableIntent: PilotEffectIntent = {
+		path: declared.path,
+		...(declared.sha256 !== undefined ? { sha256: declared.sha256 } : {}),
+		...(declared.ownerUid !== undefined ? { ownerUid: declared.ownerUid } : {}),
+		...(declared.ownerName !== undefined ? { ownerName: declared.ownerName } : {}),
+	};
+	if (observeFilesystemEffect(durableIntent, ownerDefaults).verified) {
+		return refuse(
+			"effect_observed_present",
+			"the declared consequence holds on disk, so an absence finding is contradicted and the identity is not closed as absent",
+		);
+	}
+	if (options.inProcessDeclaration && observeFilesystemEffect(options.inProcessDeclaration, ownerDefaults).verified) {
+		return refuse(
+			"effect_observed_present",
+			"the declared consequence holds on disk, so an absence finding is contradicted and the identity is not closed as absent",
+		);
+	}
+	return {
+		ok: true,
+		basis: `durable declaration ${declared.path} is recorded and every durable observation shows it did not land`,
+	};
+}
+
 /** sha256 of the exact durable release-claim line the broker committed for this intent. */
 function releaseClaimLineHash(claimJournalPath: string, intentId: string): string | undefined {
 	let raw: string;
@@ -917,6 +1172,10 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 	// present effect as absent re-opens the identity for a second execution.
 	const declaredConsequences = new Map<string, PilotEffectIntent>();
 	const effectOwnerDefaults = { ownerUid: options.effectOwner?.uid, ownerName: options.effectOwner?.name };
+	// Durable export of every phase for this state root. The pre-execution
+	// authorization line is the DECLARATION SOURCE the absence fence reads, so the
+	// path is resolved once here, above its first use.
+	const statusLogPath = `${stateRoot}/evidence/pilot-execution-status.jsonl`;
 	const reconciliationOptions = options.reconciliation;
 	const outcomeJournal = new ExecutionOutcomeJournal({
 		path: `${stateRoot}/journals/stage2c-eoj.jsonl`,
