@@ -143,7 +143,7 @@ describe("Ma'at governed action acceptance", () => {
 
 		expect(result.ok).toBe(true);
 		expect(result.denied).toBe(false);
-		expect(result.receipt).toMatchObject({ decision: "allow", outcome: "executed", toolName: "fixture_write" });
+		expect(result.receipt).toMatchObject({ decision: "allow", outcome: "effect_invoked", toolName: "fixture_write" });
 		expect(existsSync(target)).toBe(true);
 		expect(tool).toHaveBeenCalledTimes(1);
 		expect((await evidence.verify()).valid).toBe(true);
@@ -187,7 +187,7 @@ describe("Ma'at governed action acceptance", () => {
 		const first = JSON.parse(lines[0]);
 		first.reason = "tampered";
 		lines[0] = JSON.stringify(first);
-		writeFileSync(copy, lines.join("\n") + "\n");
+		writeFileSync(copy, `${lines.join("\n")}\n`);
 		const verification = await new GitMaatEvidenceLog(copy).verify();
 		expect(verification.valid).toBe(false);
 		expect(verification.brokenAt).toBe(1);

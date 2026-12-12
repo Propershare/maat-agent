@@ -251,10 +251,18 @@ function toState(
 		reason: outcome.reason,
 		...(pilot ? { pilot } : {}),
 	});
+	// `ok` means the governed operation completed, not that an external effect
+	// was verified. Only an explicit effect_verified result may say `verified`;
+	// a non-consequential completion (delegate, observation, etc.) is unverified.
+	const status = outcome.ok && outcome.externalSuccess !== true ? "unverified" : derived.status;
 	return {
-		status: derived.status,
+		status,
 		reason: outcome.reason,
-		...(derived.basis !== undefined ? { basis: derived.basis } : {}),
+		...(derived.basis !== undefined
+			? { basis: derived.basis }
+			: !outcome.ok && outcome.effectStatus !== undefined
+				? { basis: outcome.effectStatus }
+				: {}),
 		...(pilot?.attemptId ? { attemptId: pilot.attemptId } : {}),
 		actionId: context.actionId,
 		correlationId: context.correlationId,

@@ -2,7 +2,7 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
-import type { BrokerRequest, BrokerResult } from "./broker.js";
+import type { BrokerExecutionStatus, BrokerRequest, BrokerResult } from "./broker.js";
 import { checkConfigurationAuthority } from "./configuration-authority.js";
 import { hasSecretMaterial, type SecretMaterial } from "./identity-credential.js";
 import {
@@ -83,6 +83,63 @@ export interface GuardVerdict {
 	evidence?: Record<string, unknown>;
 }
 
+/**
+ * The five-state effect vocabulary a governed completion receipt may carry.
+ * `effect_invoked` means the handler returned; it is NOT external success.
+ * `effect_verified` requires an independent observation of the consequence.
+ */
+export type EffectOutcome =
+	| "effect_invoked"
+	| "effect_verified"
+	| "effect_unverified"
+	| "effect_uncertain"
+	| "denied"
+	| "failed";
+
+/**
+ * Map an authoritative broker/Stage 2C execution status onto the receipt's
+ * effect vocabulary. Missing evidence is never promoted: a handler return is
+ * `effect_invoked`, an established failure is `failed`, and an unknown external
+ * outcome stays unverified/uncertain.
+ */
+export function receiptEffectOutcome(executionStatus?: BrokerExecutionStatus, isError = false): EffectOutcome {
+	switch (executionStatus?.status) {
+		case "effect_verified":
+		case "verified":
+		case "written":
+			return "effect_verified";
+		case "effect_unverified":
+		case "unverified":
+			return "effect_unverified";
+		case "effect_uncertain":
+		case "uncertainty":
+			return "effect_uncertain";
+		case "effect_invoked":
+			return "effect_invoked";
+		case "denied":
+		case "denial":
+		case "refused":
+			return "denied";
+		case "failed":
+		case "failure":
+			return "failed";
+		default:
+			return isError ? "failed" : "effect_invoked";
+	}
+}
+
+/**
+ * A completion receipt permits external/operation success only when it proves
+ * the effect, or when it describes a non-consequential handler completion.
+ * A receipt bound to an intended consequence that is not `effect_verified`
+ * never certifies success.
+ */
+export function receiptCertifiesSuccess(receipt?: EvidenceReceipt): boolean {
+	if (!receipt) return true;
+	if (receipt.outcome === "effect_verified") return receipt.externalSuccess !== false;
+	return receipt.outcome === "effect_invoked" && receipt.intendedConsequence === undefined;
+}
+
 export interface EvidenceInput {
 	actorId: string;
 	actorRing: AgentRing;
@@ -122,6 +179,18 @@ export interface EvidenceInput {
 	verification?: string;
 	/** The intended consequence this receipt is bound to (effect-specific contract). */
 	intendedConsequence?: string;
+	/**
+	 * Whether the handler returned/committed a result. `handlerCompleted` is a
+	 * statement about the handler only; it is NOT external success.
+	 */
+	handlerCompleted?: boolean;
+	/**
+	 * True only when this receipt carries independently verified external
+	 * success (`outcome: "effect_verified"`). Never set from model text.
+	 */
+	externalSuccess?: boolean;
+	/** Always false: model prose can never certify an external effect. */
+	modelTextCertified?: boolean;
 	actionId?: string;
 	correlationId?: string;
 	policyVersion?: string;
@@ -239,7 +308,7 @@ export class MaatPolicyEngine {
 		for (const policy of this.policies) {
 			for (const rule of policy.rules) {
 				if (!this.matches(rule, { agent_id: agentId, action, resource, ring })) continue;
-				const reason = rule.reason ?? "Rule " + rule.id + " matched";
+				const reason = rule.reason ?? `Rule ${rule.id} matched`;
 				if (rule.then === "allow") {
 					return { allowed: true, reason, policyId: policy.id, action, resource, agentId, ring };
 				}
@@ -261,7 +330,7 @@ export class MaatPolicyEngine {
 				if (rule.then === "escalate") {
 					return {
 						allowed: false,
-						reason: "Escalation required: " + reason,
+						reason: `Escalation required: ${reason}`,
 						policyId: policy.id,
 						escalate: true,
 						action,
@@ -279,7 +348,7 @@ export class MaatPolicyEngine {
 		);
 		return {
 			allowed,
-			reason: ring + " " + (allowed ? "can" : "cannot") + " perform " + action + " (default rule)",
+			reason: `${ring} ${allowed ? "can" : "cannot"} perform ${action} (default rule)`,
 			action,
 			resource,
 			agentId,
@@ -668,6 +737,8 @@ export interface GovernedToolResult {
 	receipt: EvidenceReceipt;
 	result?: unknown;
 	error?: string;
+	/** Authoritative composition-root status; can only weaken a success claim. */
+	executionStatus?: BrokerExecutionStatus;
 }
 
 export interface AuthorizedAction {
@@ -714,13 +785,13 @@ export class GovernedToolRuntime {
 
 	async authorize(request: GovernedToolRequest): Promise<AuthorizedAction> {
 		const actor = this.options.policy.getIdentity(request.actorId);
-		const action = "tool." + request.toolName;
+		const action = `tool.${request.toolName}`;
 		const resource = request.resource ?? "";
 		const binding = request.security;
 		const configAuthority = checkConfigurationAuthority(request.toolName, request.params);
 		if (configAuthority.protected) {
 			const deniedPolicy = this.options.policy.evaluate(request.actorId, action, resource);
-			const reason = "Governance configuration protected: " + (configAuthority.reason ?? "mutation denied");
+			const reason = `Governance configuration protected: ${configAuthority.reason ?? "mutation denied"}`;
 			const deniedGuard: GuardVerdict = { decision: "deny", reason };
 			const receipt = await this.options.evidence.append({
 				actorId: actor.agentId,
@@ -794,7 +865,7 @@ export class GovernedToolRuntime {
 		} catch (error) {
 			guard = {
 				decision: "deny",
-				reason: "Governance guard unavailable: " + (error instanceof Error ? error.message : String(error)),
+				reason: `Governance guard unavailable: ${error instanceof Error ? error.message : String(error)}`,
 			};
 		}
 		const allowed = policy.allowed && guard.decision === "allow";
@@ -821,17 +892,30 @@ export class GovernedToolRuntime {
 		return { request, allowed: false, reason: guard.reason, policy, guard, receipt };
 	}
 
-	async complete(authorized: AuthorizedAction, _result: unknown, isError = false): Promise<EvidenceReceipt> {
+	async complete(
+		authorized: AuthorizedAction,
+		_result: unknown,
+		isError = false,
+		executionStatus?: BrokerExecutionStatus,
+	): Promise<EvidenceReceipt> {
 		const actor = this.options.policy.getIdentity(authorized.request.actorId);
+		const outcome: EffectOutcome = isError ? "failed" : receiptEffectOutcome(executionStatus, isError);
+		const handlerCompleted = !isError && outcome !== "denied" && outcome !== "failed";
 		return this.options.evidence.append({
 			actorId: actor.agentId,
 			actorRing: actor.ring,
-			action: "tool." + authorized.request.toolName,
+			action: `tool.${authorized.request.toolName}`,
 			resource: authorized.request.resource ?? "",
 			toolName: authorized.request.toolName,
 			decision: "allow",
-			outcome: isError ? "failed" : "executed",
-			reason: isError ? "Tool execution failed after authorization" : authorized.reason,
+			outcome,
+			reason:
+				executionStatus?.reason ??
+				(isError ? "handler_failed:no_verification_supplied" : "handler_completed_unverified"),
+			verification: executionStatus?.basis ?? (isError ? "handler_failed" : "no_verification_supplied"),
+			handlerCompleted,
+			externalSuccess: outcome === "effect_verified",
+			modelTextCertified: false,
 			actionId: authorized.request.security?.actionId ?? authorized.request.actionId,
 			correlationId: authorized.request.security?.correlationId ?? authorized.request.correlationId,
 			policyVersion: authorized.guard.policyVersion ?? authorized.request.policyVersion,
@@ -884,23 +968,22 @@ export class GovernedToolRuntime {
 		try {
 			handoff = await journalExecutionIntentHandoff({
 				journal: this.options.intentJournal,
-				releaseId: "release-" + binding.actionId,
+				releaseId: `release-${binding.actionId}`,
 				intent: buildExecutionIntent({
 					actionId: binding.actionId,
 					correlationId: binding.correlationId,
 					actorId: request.actorId,
 					actorRing: actor.ring,
 					operation: request.toolName,
-					resource: request.resource ?? "tool:" + request.toolName,
+					resource: request.resource ?? `tool:${request.toolName}`,
 					argumentHash: binding.argumentHash,
-					guardDecisionReference: authorized.guard.explanationId ?? "guard:" + binding.actionId,
+					guardDecisionReference: authorized.guard.explanationId ?? `guard:${binding.actionId}`,
 					policyVersion: authorized.guard.policyVersion ?? request.policyVersion ?? "unversioned",
-					bindingReference: "binding:" + computeBindingHash(security.identitySecret, binding),
+					bindingReference: `binding:${computeBindingHash(security.identitySecret, binding)}`,
 				}),
 			});
 		} catch (error) {
-			const reason =
-				"Execution intent journal unavailable: " + (error instanceof Error ? error.message : String(error));
+			const reason = `Execution intent journal unavailable: ${error instanceof Error ? error.message : String(error)}`;
 			return await this.deniedResult(authorized, boundRequest, reason, binding);
 		}
 		const brokerRequest: BrokerRequest = {
@@ -919,13 +1002,45 @@ export class GovernedToolRuntime {
 		try {
 			brokerResult = await this.options.broker.execute(brokerRequest, () => handler(boundRequest.params));
 		} catch (error) {
-			const reason = "Security broker unavailable: " + (error instanceof Error ? error.message : String(error));
+			const reason = `Security broker unavailable: ${error instanceof Error ? error.message : String(error)}`;
 			return await this.deniedResult(authorized, boundRequest, reason, binding);
 		}
 		if (!brokerResult.ok) {
-			return await this.deniedResult(authorized, boundRequest, brokerResult.reason, binding);
+			return await this.deniedResult(
+				authorized,
+				boundRequest,
+				brokerResult.reason,
+				binding,
+				brokerResult.executionStatus,
+			);
 		}
-		const receipt = await this.complete({ ...authorized, request: boundRequest }, brokerResult.result, false);
+		if (brokerResult.executionStatus && receiptEffectOutcome(brokerResult.executionStatus) !== "effect_verified") {
+			return await this.unverifiedResult(
+				authorized,
+				boundRequest,
+				brokerResult.reason,
+				brokerResult.executionStatus,
+			);
+		}
+		const authoritativeReceipt = brokerResult.receipt;
+		if (!brokerResult.executionStatus && authoritativeReceipt && !receiptCertifiesSuccess(authoritativeReceipt)) {
+			return {
+				ok: false,
+				denied: authoritativeReceipt.outcome === "denied" || authoritativeReceipt.outcome === "failed",
+				reason: authoritativeReceipt.reason || brokerResult.reason,
+				policy: authorized.policy,
+				guard: authorized.guard,
+				receipt: authoritativeReceipt,
+			};
+		}
+		const receipt =
+			authoritativeReceipt ??
+			(await this.complete(
+				{ ...authorized, request: boundRequest },
+				brokerResult.result,
+				false,
+				brokerResult.executionStatus,
+			));
 		return {
 			ok: true,
 			denied: false,
@@ -934,6 +1049,7 @@ export class GovernedToolRuntime {
 			guard: authorized.guard,
 			receipt,
 			result: brokerResult.result,
+			...(brokerResult.executionStatus ? { executionStatus: brokerResult.executionStatus } : {}),
 		};
 	}
 
@@ -960,17 +1076,24 @@ export class GovernedToolRuntime {
 		request: GovernedToolRequest,
 		reason: string,
 		binding?: ActionBinding,
+		executionStatus?: BrokerExecutionStatus,
 	): Promise<GovernedToolResult> {
 		const actor = this.options.policy.getIdentity(request.actorId);
+		const outcome: EffectOutcome = executionStatus ? receiptEffectOutcome(executionStatus) : "denied";
 		const receipt = await this.options.evidence.append({
 			actorId: actor.agentId,
 			actorRing: actor.ring,
-			action: "tool." + request.toolName,
+			action: `tool.${request.toolName}`,
 			resource: request.resource ?? "",
 			toolName: request.toolName,
-			decision: "deny",
-			outcome: "denied",
+			decision: executionStatus ? "allow" : "deny",
+			outcome,
 			reason,
+			verification: executionStatus?.basis ?? "broker_denied",
+			handlerCompleted:
+				outcome === "effect_unverified" || outcome === "effect_uncertain" || outcome === "effect_invoked",
+			externalSuccess: false,
+			modelTextCertified: false,
 			actionId: binding?.actionId ?? request.actionId,
 			correlationId: binding?.correlationId ?? request.correlationId,
 			argumentHash: binding?.argumentHash ?? request.argumentHash,
@@ -979,11 +1102,30 @@ export class GovernedToolRuntime {
 		});
 		return {
 			ok: false,
-			denied: true,
+			denied: outcome === "denied" || outcome === "failed",
 			reason,
 			policy: authorized.policy,
 			guard: authorized.guard,
 			receipt,
+			...(executionStatus ? { executionStatus } : {}),
+		};
+	}
+
+	private async unverifiedResult(
+		authorized: AuthorizedAction,
+		request: GovernedToolRequest,
+		reason: string,
+		executionStatus: BrokerExecutionStatus,
+	): Promise<GovernedToolResult> {
+		const receipt = await this.complete({ ...authorized, request }, undefined, false, executionStatus);
+		return {
+			ok: false,
+			denied: false,
+			reason: executionStatus.reason || reason,
+			policy: authorized.policy,
+			guard: authorized.guard,
+			receipt,
+			executionStatus,
 		};
 	}
 }

@@ -1,10 +1,10 @@
+import { classifyHandlerFailure, type EffectFailureFacts, inspectHandlerResult } from "./effect-failure.js";
 import type {
 	ExecutionIntentReleaseStore,
 	ReleaseClaimExpectation,
 	ReleaseClaimResult,
 } from "./execution-intent-journal.js";
-import { type EffectFailureFacts, classifyHandlerFailure, inspectHandlerResult } from "./effect-failure.js";
-import type { GuardWireDecision } from "./index.js";
+import type { EvidenceReceipt, GuardWireDecision } from "./index.js";
 import { type ActionBinding, type ReplayStore, type SecurityConfig, validateActionSecurity } from "./security.js";
 
 export interface BrokerRequest {
@@ -54,6 +54,13 @@ export interface BrokerResult {
 	result?: unknown;
 	/** Set only by a composition root that governs this operation through Stage 2C. */
 	executionStatus?: BrokerExecutionStatus;
+	/**
+	 * Authoritative completion receipt recorded by the composition root for this
+	 * operation (Stage 2C effect_invoked/effect_verified/effect_unverified/...).
+	 * When present, the service returns THIS receipt instead of minting a legacy
+	 * v1 `executed` completion receipt.
+	 */
+	receipt?: EvidenceReceipt;
 	/**
 	 * Typed handler failure (refusal causality correction). Present if and only
 	 * if the released operation reported failure — by throwing OR by resolving a
@@ -157,7 +164,7 @@ export class SideEffectBroker {
 				ok: false,
 				denied: true,
 				executed: false,
-				reason: "release claim unavailable: " + (error instanceof Error ? error.message : String(error)),
+				reason: `release claim unavailable: ${error instanceof Error ? error.message : String(error)}`,
 			};
 		}
 		if (!release.claimed) {
@@ -165,7 +172,7 @@ export class SideEffectBroker {
 				ok: false,
 				denied: true,
 				executed: false,
-				reason: "release claim denied: " + (release.reason ?? "no verified durable execution intent claim"),
+				reason: `release claim denied: ${release.reason ?? "no verified durable execution intent claim"}`,
 			};
 		}
 		// The claim is durably committed. A composition root may now pin this
@@ -181,7 +188,7 @@ export class SideEffectBroker {
 					ok: false,
 					denied: true,
 					executed: false,
-					reason: "release claim pin unavailable: " + (error instanceof Error ? error.message : String(error)),
+					reason: `release claim pin unavailable: ${error instanceof Error ? error.message : String(error)}`,
 				};
 			}
 		}

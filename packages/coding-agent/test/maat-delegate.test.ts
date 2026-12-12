@@ -511,7 +511,7 @@ describe("pilot composition — governed delegate dispatch", () => {
 		const details = (
 			outcome.result as { details?: { governance?: { status?: string }; receipt?: { action?: string } } }
 		).details;
-		expect(details?.governance?.status).toBe("verified");
+		expect(details?.governance?.status).toBe("unverified");
 		expect(details?.receipt?.action).toBe("tool.delegate");
 
 		// The inbox envelope exists and verifies under the trusted identity secret.
@@ -528,7 +528,7 @@ describe("pilot composition — governed delegate dispatch", () => {
 		const delegateReceipts = receipts.filter((receipt) => receipt.action === "tool.delegate");
 		expect(delegateReceipts).toHaveLength(1);
 		expect(delegateReceipts[0]?.decision).toBe("allow");
-		expect(delegateReceipts[0]?.outcome).toBe("executed");
+		expect(delegateReceipts[0]?.outcome).toBe("effect_invoked");
 		expect(await rig.comp.evidence.verify()).toMatchObject({ valid: true });
 
 		// KEY CONTRACT: delegate is NON-consequential, so no pilot execution status
@@ -548,6 +548,7 @@ describe("pilot composition — governed delegate dispatch", () => {
 		expect(outcome.threw).toBe(true);
 		expect(outcome.message).toMatch(/schema_invalid/);
 		expect(readdirSync(join(rig.dir, "inbox-ka2"))).toEqual([]);
+		expect(rig.evidence().filter((receipt) => receipt.outcome === "effect_verified")).toEqual([]);
 		expect(rig.evidence().filter((receipt) => receipt.outcome === "executed")).toEqual([]);
 	});
 
@@ -560,6 +561,7 @@ describe("pilot composition — governed delegate dispatch", () => {
 		expect(outcome.message).toMatch(/operation not allowlisted/);
 		// The refusal is authoritative and structured, never a success claim.
 		expect(outcome.message?.startsWith("denial: ")).toBe(true);
+		expect(rig.evidence().filter((receipt) => receipt.outcome === "effect_verified")).toEqual([]);
 		expect(rig.evidence().filter((receipt) => receipt.outcome === "executed")).toEqual([]);
 		// No delegation could exist: with no registry the composition registered no
 		// recipient at all, so no inbox was even created.

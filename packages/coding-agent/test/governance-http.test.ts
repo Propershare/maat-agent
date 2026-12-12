@@ -49,7 +49,7 @@ async function startGuard(handler: (req: IncomingMessage, res: ServerResponse) =
 	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
 	const address = server.address();
 	if (!address || typeof address === "string") throw new Error("Mock Guard did not bind a TCP port");
-	return "http://127.0.0.1:" + address.port;
+	return `http://127.0.0.1:${address.port}`;
 }
 
 function jsonResponse(res: ServerResponse, body: unknown, status = 200): void {
@@ -346,7 +346,8 @@ describe("Tehuti Guard HTTP adapter", () => {
 		expect(sideEffect).toHaveBeenCalledTimes(1);
 		expect(existsSync(target)).toBe(true);
 		const records = await evidence.all();
-		expect(records.some((record) => record.decision === "allow" && record.outcome === "executed")).toBe(true);
+		expect(records.some((record) => record.decision === "allow" && record.outcome === "effect_invoked")).toBe(true);
+		expect(records.some((record) => record.outcome === "executed")).toBe(false);
 		expect((await evidence.verify()).valid).toBe(true);
 	});
 });

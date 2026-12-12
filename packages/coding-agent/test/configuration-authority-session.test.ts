@@ -91,7 +91,8 @@ describe("Milestone 1A real AgentSession configuration authority", () => {
 			expect(existsSync(allowed)).toBe(true);
 			const receipts = await evidence.all();
 			expect(receipts.filter((r) => r.decision === "deny")).toHaveLength(2);
-			expect(receipts.some((r) => r.outcome === "executed")).toBe(true);
+			expect(receipts.some((r) => r.outcome === "effect_invoked")).toBe(true);
+			expect(receipts.some((r) => r.outcome === "executed")).toBe(false);
 			await expect(evidence.verify()).resolves.toMatchObject({ valid: true });
 		} finally {
 			harness.cleanup();

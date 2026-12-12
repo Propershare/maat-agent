@@ -65,6 +65,7 @@ import {
 	type Stage2CExecuteResult,
 	Stage2CGovernedExecutionLayer,
 } from "../governance/stage2c-execution.js";
+import { EffectReceiptStore, type ReceiptProducer } from "./attempt-receipts.js";
 import {
 	type DelegationCaller,
 	type DelegationRecipient,
@@ -72,7 +73,6 @@ import {
 	GovernedDelegationDispatcher,
 } from "./delegation.js";
 import { type BrokerClient, GovernedActionService } from "./governed-actions.js";
-import { EffectReceiptStore, type ReceiptProducer } from "./attempt-receipts.js";
 import {
 	captureFilesystemPreState,
 	describePilotConsequence,
@@ -890,12 +890,12 @@ export interface PilotDurableAbsenceFenceOptions {
 	inProcessDeclaration?: PilotEffectIntent;
 }
 
-export type PilotDurableAbsenceVerdict =
-	| { ok: true; basis: string }
-	| { ok: false; code: string; detail: string };
+export type PilotDurableAbsenceVerdict = { ok: true; basis: string } | { ok: false; code: string; detail: string };
 
 function asPlainRecord(value: unknown): Record<string, unknown> | undefined {
-	return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+	return value !== null && typeof value === "object" && !Array.isArray(value)
+		? (value as Record<string, unknown>)
+		: undefined;
 }
 
 /** Recover the declared consequence from one durable record (new field, or the write binding). */
@@ -1041,7 +1041,9 @@ function evaluateDurableAbsenceFence(options: PilotDurableAbsenceFenceOptions): 
 		(record) =>
 			record.phase === "pre_execution_authorization" &&
 			(record.attemptId === attemptId ||
-				(record.attemptId === undefined && typeof record.actionId === "string" && legacyActionIds.has(record.actionId))),
+				(record.attemptId === undefined &&
+					typeof record.actionId === "string" &&
+					legacyActionIds.has(record.actionId))),
 	);
 	if (authorizations.length === 0) {
 		// Nothing durable says this attempt declared a consequence — and an
@@ -1067,7 +1069,9 @@ function evaluateDurableAbsenceFence(options: PilotDurableAbsenceFenceOptions): 
 		}
 		declarations.push(declared);
 	}
-	const distinct = new Map(declarations.map((declared) => [`${declared.path}\u0000${declared.sha256 ?? ""}`, declared]));
+	const distinct = new Map(
+		declarations.map((declared) => [`${declared.path}\u0000${declared.sha256 ?? ""}`, declared]),
+	);
 	if (distinct.size > 1) {
 		return refuse(
 			"durable_declaration_ambiguous",
@@ -1342,7 +1346,9 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 							"durable_evidence_unavailable: this attempt's durable outcomes could not be read, so an absence finding cannot be checked and is refused",
 					};
 				}
-				const minePrior = prior.filter((record) => (record as { attemptId?: string }).attemptId === request.attemptId);
+				const minePrior = prior.filter(
+					(record) => (record as { attemptId?: string }).attemptId === request.attemptId,
+				);
 				const reconcilable =
 					minePrior.some((record) => record.kind === "attempt_uncertain") &&
 					!minePrior.some((record) => record.kind === "attempt_succeeded" || record.kind === "reconciled");
@@ -1993,7 +1999,11 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 				return { ...base, status: "denied", basis: `authorize_refused:${failure.code ?? "authorize_refused"}` };
 			}
 			if (failure.stage === "local_write") {
-				return { ...base, status: "effect_unverified", basis: `local_write_failed:${failure.code ?? "local_write_failed"}` };
+				return {
+					...base,
+					status: "effect_unverified",
+					basis: `local_write_failed:${failure.code ?? "local_write_failed"}`,
+				};
 			}
 			if (failure.stage === "settlement") {
 				return { ...base, status: "effect_unverified", basis: "settlement_mismatch" };
@@ -2185,7 +2195,8 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 			// runtime; every other consequential tool is an uninstrumented command the
 			// runtime merely supervises. That distinction — not a filesystem heuristic
 			// — decides whether the effect can ever be credited.
-			const receiptProducer: ReceiptProducer = request.toolName === "write_file" ? "governed_write" : "supervised_effect";
+			const receiptProducer: ReceiptProducer =
+				request.toolName === "write_file" ? "governed_write" : "supervised_effect";
 			// Remember what THIS attempt declared, so a later reconciliation can be
 			// checked against the disk instead of trusted blind (see performReconcile).
 			declaredConsequences.set(attemptId, effectIntent);
@@ -2309,10 +2320,10 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 					throw handlerError !== undefined
 						? classifyHandlerFailure(handlerError)
 						: (inspectHandlerResult(result) ??
-							new EffectFailureError(
-								result.denied === true ? "denied" : "failed",
-								result.reason ?? "broker reported failure",
-							));
+								new EffectFailureError(
+									result.denied === true ? "denied" : "failed",
+									result.reason ?? "broker reported failure",
+								));
 				}
 				// ESTABLISHING EVIDENCE (attempt-bound receipt). Only reached when the
 				// handler COMPLETED (a refusal threw above), and minted only when the
@@ -2331,7 +2342,9 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 						operation: receiptOperation,
 						argumentDigest: receiptArgumentDigest,
 						executionOutcome:
-							(result.result as { status?: unknown } | undefined)?.status === "written" ? "written" : "completed",
+							(result.result as { status?: unknown } | undefined)?.status === "written"
+								? "written"
+								: "completed",
 						producer: receiptProducer,
 					});
 				}
@@ -2372,11 +2385,13 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 					reason: "executed once; effect independently verified",
 					result: stage.result,
 					executionStatus: status,
+					receipt: stage.evidencePair?.at(-1),
 				};
 			}
 			// NOT success. The caller (GovernedActionService -> createBrokerAgentTool)
-			// receives a non-ok result carrying the authoritative reason, so no v1
-			// "executed" receipt is written and no model claim can be certified.
+			// receives a non-ok result carrying the authoritative reason and the
+			// Stage 2C completion receipt, so no v1 "executed" receipt is written and
+			// no model claim can be certified.
 			return {
 				ok: false,
 				denied: status.status === "denied",
@@ -2385,6 +2400,7 @@ export function createPilotComposition(options: PilotCompositionOptions): PilotC
 				// Authoritative status travels with the result so the tool layer can
 				// report a structured (never free-text) outcome to the model.
 				executionStatus: status,
+				receipt: stage.evidencePair?.at(-1),
 			};
 		},
 	};

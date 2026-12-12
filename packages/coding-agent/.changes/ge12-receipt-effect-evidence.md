@@ -1,0 +1,1 @@
+- Fixed governed-action receipts so handler completion is recorded as `effect_invoked`, while external success requires an independently verified `effect_verified` effect; denied, failed and unverified outcomes can no longer be promoted by a model completion claim.
