@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from .broker_client import BrokerClient, BrokerUnavailable, Release
+from .enforcement import ApprovalLedger, EmergencyStop
 from .guard_client_v2 import GuardClient, GuardUnavailable, GuardVerdict
 
 READ_ONLY = frozenset({"read_file", "search_files", "web_search", "web_extract", "vision_analyze",
@@ -67,6 +68,8 @@ class AdapterConfig:
     machine_id: str | None = None
     actor_id: str = "imhotep"
     role: str = "operator"
+    stop_path: str = "/run/maat/GOVERNANCE-STOP"
+    ledger_path: str = "~/.maat/approvals.jsonl"
 
     @classmethod
     def from_env(cls) -> "AdapterConfig":
@@ -79,6 +82,8 @@ class AdapterConfig:
             machine_id=os.environ.get("TEHUTI_GUARD_MACHINE_ID"),
             actor_id=os.environ.get("MAAT_AGENT_ID", "imhotep"),
             role=os.environ.get("MAAT_AGENT_ROLE", "operator"),
+            stop_path=os.environ.get("MAAT_STOP_FILE", "/run/maat/GOVERNANCE-STOP"),
+            ledger_path=os.environ.get("MAAT_APPROVAL_LEDGER", "~/.maat/approvals.jsonl"),
         )
 
 
@@ -91,6 +96,8 @@ class MaatAdapterV2:
                                          actor_id=self.config.actor_id, role=self.config.role)
         self.broker = broker or BrokerClient(socket_path=self.config.broker_socket)
         self.journal = Path(os.path.expanduser(self.config.journal_path))
+        self.stop = EmergencyStop(self.config.stop_path)
+        self.ledger = ApprovalLedger(self.config.ledger_path)
 
     def _record(self, **f: Any) -> None:
         try:
@@ -109,6 +116,11 @@ class MaatAdapterV2:
         meta: dict[str, Any] = {"surface": surface, "kind": kind, "risk": risk,
                                 "resource": resource, "actionId": action_id,
                                 "correlationId": correlation_id}
+
+        if self.stop.engaged():
+            reason = self.stop.reason()
+            self._record(tool=tool_name, state="blocked_emergency_stop", **meta)
+            return False, f"Ma'at emergency stop engaged — no new governed mutations ({reason})", {**meta, "state": "blocked_emergency_stop"}
 
         if not self.config.enabled:
             self._record(tool=tool_name, state="adapter_disabled", **meta)
@@ -130,9 +142,23 @@ class MaatAdapterV2:
             return False, f"Ma'at rejected {kind}/{resource}: {verdict.reason}", {**meta, "state": STATE_DENIED}
 
         if verdict.decision == "review":
-            self._record(tool=tool_name, state=STATE_PENDING, **meta)
-            return False, (f"Ma'at requires human approval for {kind}/{resource} "
-                           f"({verdict.reason}); action held as {action_id}"), {**meta, "state": STATE_PENDING}
+            token = str(args.get("approval_token") or "")
+            if token:
+                ok, why = self.ledger.consume(token=token, action_id=action_id,
+                                              operation=kind, resource=resource)
+                meta["approval"] = why
+                if ok:
+                    verdict = GuardVerdict(decision="allow", reason=f"human approval consumed ({why})",
+                                           severity=verdict.severity, correlation_id=verdict.correlation_id,
+                                           explanation_id=verdict.explanation_id, raw=verdict.raw)
+                    meta["guard"] = "allow_after_approval"
+                else:
+                    self._record(tool=tool_name, state="blocked_approval_invalid", **meta)
+                    return False, f"Ma'at approval rejected: {why}", {**meta, "state": "blocked_approval_invalid"}
+            else:
+                self._record(tool=tool_name, state=STATE_PENDING, **meta)
+                return False, (f"Ma'at requires human approval for {kind}/{resource} "
+                               f"({verdict.reason}); action held as {action_id}"), {**meta, "state": STATE_PENDING}
 
         # 2. allow ⇒ broker eligibility, never direct execution
         try:
