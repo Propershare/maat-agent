@@ -61,6 +61,7 @@ class BrokerUnavailable(RuntimeError):
 class Release:
     released: bool
     receipt_id: str = ""
+    attempt_id: str = ""      # the attemptId this authorization is bound to
     status: str = ""          # write_authorized | effect_invoked | denied
     reason: str = ""
     raw: dict[str, Any] | None = None
@@ -151,9 +152,14 @@ class BrokerClient:
         if resp.get("released") is True or resp.get("claimed") is True:
             return Release(released=True, receipt_id=str(resp.get("receiptId") or ""),
                            status=str(resp.get("status") or "effect_invoked"), raw=resp)
-        authz = resp.get("authorizationId") or resp.get("authorization_id")
+        # real reply shape: {"ok": true, "result": {"authorization": {...}}}
+        result = resp.get("result") if isinstance(resp.get("result"), dict) else {}
+        authorization = result.get("authorization") if isinstance(result.get("authorization"), dict) else {}
+        authz = (authorization.get("authorizationId") or resp.get("authorizationId")
+                 or resp.get("authorization_id"))
         if resp.get("ok") is True and authz:
-            return Release(released=True, receipt_id=str(authz), status="write_authorized", raw=resp)
+            return Release(released=True, receipt_id=str(authz), attempt_id=str(body["attemptId"]),
+                           status="write_authorized", raw=resp)
         return Release(released=False,
                        reason=str(resp.get("error") or resp.get("detail") or "broker refused"),
                        raw=resp)

@@ -176,7 +176,8 @@ class MaatAdapterV2:
             self._record(tool=tool_name, state=STATE_BROKER_FAIL, **meta)
             return False, f"Ma'at broker refused release: {release.reason}", {**meta, "state": STATE_BROKER_FAIL}
 
-        meta.update(released=True, receipt=release.receipt_id, receiptStatus=release.status)
+        meta.update(released=True, receipt=release.receipt_id, receiptStatus=release.status,
+                    attempt=getattr(release, "attempt_id", ""))
         self._record(tool=tool_name, state=STATE_EXECUTE, **meta)
         return True, f"released by Ma'at broker ({release.status} {release.receipt_id})", {**meta, "state": STATE_EXECUTE}
 
