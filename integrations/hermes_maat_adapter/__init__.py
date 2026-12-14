@@ -1,33 +1,28 @@
-"""Hermes plugin entry point for the Ma'at governance adapter.
+"""Hermes plugin entry — Ma'at adapter v2 (canonical).
 
-Install (per profile, deployment only — implementation lives in this repo):
+Install (deployment only; implementation lives here):
+    ln -s <repo>/integrations/hermes_maat_adapter <profile>/plugins/maat-governance
 
-    ln -s <repo>/integrations/hermes-maat-adapter ~/.hermes/plugins/maat-governance
-
-Then in the profile config:
-
-    plugins:
-      enabled: [maat-governance]
-    # plus fail_closed for pre_tool_call (see ARCHITECTURE.md)
-
-Registration is deliberately unconditional: if the module cannot construct a
-guard client, every consequential call is denied (fail closed) rather than
-running unsupervised.
+Registration is unconditional: if a guard or broker client cannot be built,
+every consequential call is denied (fail closed) rather than running
+unsupervised.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from .adapter import AdapterConfig, MaatAdapter, coverage_report
+from .adapter_v2 import (STATE_BROKER_FAIL, STATE_DENIED, STATE_EXECUTE,
+                         STATE_GUARD_FAIL, STATE_PENDING, AdapterConfig,
+                         MaatAdapterV2, classify)
 
-ADAPTER: MaatAdapter | None = None
+ADAPTER: MaatAdapterV2 | None = None
 
 
-def _adapter() -> MaatAdapter:
+def _adapter() -> MaatAdapterV2:
     global ADAPTER
     if ADAPTER is None:
-        ADAPTER = MaatAdapter(AdapterConfig.from_env())
+        ADAPTER = MaatAdapterV2(AdapterConfig.from_env())
     return ADAPTER
 
 
@@ -39,16 +34,18 @@ def _on_post_tool_call(tool_name: str = "", args: Any = None, result: Any = None
     _adapter().post_tool_call(tool_name=tool_name, args=args, result=result)
 
 
+def coverage_report() -> dict[str, Any]:
+    """Surfaces the adapter intercepts, and the states it can return."""
+    return {
+        "surfaces": ["native_tools", "shell", "delegation", "cron", "extensions",
+                     "direct_execution"],
+        "states": [STATE_EXECUTE, STATE_PENDING, STATE_DENIED, STATE_GUARD_FAIL, STATE_BROKER_FAIL],
+        "default_policy": "unclassified tool => consequential (write/high) => guard + broker required",
+        "sample_classification": {t: classify(t) for t in
+                                  ("read_file", "terminal", "delegate_task", "cronjob_manage", "some_new_tool")},
+    }
+
+
 def register(ctx: Any) -> None:
     ctx.register_hook("pre_tool_call", _on_pre_tool_call)
     ctx.register_hook("post_tool_call", _on_post_tool_call)
-    # Expose coverage for the startup assertion (see ARCHITECTURE.md §mandatory).
-    if hasattr(ctx, "register_cli_command"):
-        try:
-            ctx.register_cli_command(
-                "maat-coverage",
-                lambda: print(coverage_report()),  # type: ignore[arg-type]
-                help="Report Ma'at adapter coverage matrix",
-            )
-        except Exception:
-            pass
