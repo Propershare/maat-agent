@@ -62,6 +62,35 @@ def classify(tool_name: str) -> tuple[str, str, str]:
 
 WRITE_KINDS = frozenset({"write", "file_write", "write_file"})
 
+_OBSERVE_CMDS = frozenset({"hostname", "whoami", "pwd", "date", "uname", "id", "ls", "echo", "uptime", "df"})
+_SHELL_META = ("|", ">", "<", "&", "`", "\n", "\r", "eval", "exec", "sudo", "rm ", "mv ", "cp ", "chmod", "chown", "sed -i", "tee ")
+
+def observe_only(command: str) -> bool:
+    """True only for a strictly read-only shell command line (observation).
+
+    Conservative allowlist: every ';'-separated segment must start with an allowlisted
+    read-only program; no pipes, redirection, background, backticks or nested shells.
+    $(cmd) is allowed only when cmd itself is an allowlisted read-only program.
+    """
+    c = (command or "").strip()
+    if not c or any(m in c for m in _SHELL_META):
+        return False
+    import re as _re
+    for seg in c.split(";"):
+        seg = seg.strip()
+        if not seg:
+            continue
+        for sub in _re.findall(r"\$\(([^)]*)\)", seg):
+            word = (sub.strip().split() or [""])[0]
+            if word not in _OBSERVE_CMDS:
+                return False
+        body = _re.sub(r"\$\([^)]*\)", "", seg).strip()
+        word = (body.split() or [""])[0]
+        if word not in _OBSERVE_CMDS:
+            return False
+    return True
+
+
 @dataclass
 
 
@@ -116,6 +145,8 @@ class MaatAdapterV2:
     def authorize(self, tool_name: str, args: dict[str, Any] | None = None) -> tuple[bool, str, dict[str, Any]]:
         args = args or {}
         surface, kind, risk = classify(tool_name)
+        if kind == "shell.exec" and observe_only(str(args.get("command") or args.get("cmd") or "")):
+            kind, risk = "observe", "low"  # existing Ma'at observe path (guard allows read/observe low)
         resource = str(args.get("path") or args.get("file_path") or args.get("command") or tool_name)
         action_id = os.environ.get("MAAT_RESUME_ACTION_ID") or ""
         attempt_id = os.environ.get("MAAT_RESUME_ATTEMPT") or ""
@@ -188,6 +219,12 @@ class MaatAdapterV2:
             else:
                 self._record(tool=tool_name, state="blocked_approval_invalid", **meta)
                 return False, f"Ma'at approval rejected: {why}", {**meta, "state": "blocked_approval_invalid"}
+
+        # observation: the guard's allow verdict is the authority for read/observe;
+        # no execution is released and no broker release is required
+        if kind in ("read", "observe"):
+            self._record(tool=tool_name, state="allowed_observe", **meta)
+            return True, f"Ma'at observe allowed for {kind}/{resource} ({verdict.reason})", {**meta, "state": "allowed_observe"}
 
         # 2. allow ⇒ broker eligibility, never direct execution
         try:
