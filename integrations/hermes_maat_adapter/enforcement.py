@@ -74,6 +74,12 @@ class ApprovalLedger:
     An approval is valid for exactly one (action_id, operation, resource) triple,
     exactly once, before its expiry. A replayed token, a token presented for a
     different actionId, or an expired token is refused.
+
+    action_id="" or "*" is an operator *pre-approval*: it binds to the actionId
+    of the first action that consumes it, so an operator can authorise a
+    specific operation+resource before the agent knows its actionId. The binding
+    is recorded in the consume row, so the token stays single-use and cannot be
+    transferred to another action.
     """
 
     def __init__(self, path: str = DEFAULT_LEDGER) -> None:
@@ -115,7 +121,8 @@ class ApprovalLedger:
         grant = grants[0]
         if any(r.get("record") == "consume" and r.get("token") == token for r in rows):
             return False, "approval token already consumed (replay refused)"
-        if grant.get("action_id") != action_id:
+        bound = grant.get("action_id")
+        if bound not in ("", "*", None) and bound != action_id:
             return False, "approval bound to a different actionId (transfer refused)"
         if grant.get("operation") != operation or grant.get("resource") != resource:
             return False, "approval bound to different operation/resource"

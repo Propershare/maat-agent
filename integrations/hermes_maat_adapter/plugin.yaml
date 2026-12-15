@@ -1,0 +1,7 @@
+name: maat-governance
+version: "2.0.0"
+description: "Mandatory Ma'at governance for Hermes: every consequential tool call is classified, submitted to the Tehuti Guard for a decision, and (only when allowed) released through the certified Ma'at execution broker with settlement. Fail-closed: a missing guard or broker blocks the call."
+author: "Tehuti Lab — Propershare/maat-agent (integration branch feat/hermes-maat-adapter)"
+provides_hooks:
+  - pre_tool_call
+  - post_tool_call

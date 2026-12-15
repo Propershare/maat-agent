@@ -143,6 +143,10 @@ class MaatAdapterV2:
 
         if verdict.decision == "review":
             token = str(args.get("approval_token") or "")
+            if not token:
+                _tf = os.environ.get("MAAT_APPROVAL_TOKEN_FILE")
+                if _tf and os.path.exists(_tf):
+                    token = Path(_tf).read_text(encoding="utf-8").strip()
             if token:
                 ok, why = self.ledger.consume(token=token, action_id=action_id,
                                               operation=kind, resource=resource)
