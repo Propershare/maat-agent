@@ -72,7 +72,7 @@ exec bwrap \
   --ro-bind "$AGENT" /opt/hermes-agent \
   --ro-bind /home/suspect/.hermes/tools /home/suspect/.hermes/tools \
   --ro-bind /home/suspect/.hermes/cache/uv/archive-v0/xM6sIxGMTNbL7nxQ /opt/pylibs \
-  --ro-bind "$ADAPTER" /opt/maat-adapter \
+  --ro-bind /opt/maat-adapter /opt/maat-adapter \
   --dir /mnt --dir /mnt/stash \
   --bind /mnt/stash/imhotep-home /mnt/stash/imhotep-home \
   --bind "$PILOT" /var/lib/maat/agents/imhotep \

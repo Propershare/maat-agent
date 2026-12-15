@@ -67,7 +67,7 @@ exec bwrap \
   --ro-bind "$AGENT" /opt/hermes-agent \
   --ro-bind /home/suspect/.hermes/tools /home/suspect/.hermes/tools \
   --ro-bind /home/suspect/.hermes/cache/uv/archive-v0/xM6sIxGMTNbL7nxQ /opt/pylibs \
-  --ro-bind "$ADAPTER" /opt/maat-adapter \
+  --ro-bind /opt/maat-adapter /opt/maat-adapter \
   --bind "$PILOT" /var/lib/maat/agents/hermes \
   --ro-bind "$PILOT/work" /var/lib/maat/agents/hermes/work \
   --ro-bind "$SOCKDIR" /var/lib/maat/agents/hermes/broker \
