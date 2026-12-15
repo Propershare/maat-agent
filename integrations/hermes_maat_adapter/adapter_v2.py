@@ -116,11 +116,13 @@ class MaatAdapterV2:
         args = args or {}
         surface, kind, risk = classify(tool_name)
         resource = str(args.get("path") or args.get("file_path") or args.get("command") or tool_name)
-        action_id = str(uuid.uuid4())
+        action_id = os.environ.get("MAAT_RESUME_ACTION_ID") or str(uuid.uuid4())
+        attempt_id = (os.environ.get("MAAT_RESUME_ATTEMPT")
+                      or f"hermes:{action_id}:{uuid.uuid4().hex[:8]}")
         correlation_id = str(uuid.uuid4())
         meta: dict[str, Any] = {"surface": surface, "kind": kind, "risk": risk,
                                 "resource": resource, "actionId": action_id,
-                                "correlationId": correlation_id}
+                                "attempt": attempt_id, "correlationId": correlation_id}
 
         if self.stop.engaged():
             reason = self.stop.reason()
@@ -147,34 +149,28 @@ class MaatAdapterV2:
             return False, f"Ma'at rejected {kind}/{resource}: {verdict.reason}", {**meta, "state": STATE_DENIED}
 
         if verdict.decision == "review":
-            token = str(args.get("approval_token") or "")
-            if not token:
-                _tf = os.environ.get("MAAT_APPROVAL_TOKEN_FILE")
-                if _tf and os.path.exists(_tf):
-                    token = Path(_tf).read_text(encoding="utf-8").strip()
+            token, why = self._delivered_approval(args, action_id=action_id, attempt_id=attempt_id,
+                                                  kind=kind, resource=resource)
+            meta["approval"] = why
             if token:
-                ok, why = self.ledger.consume(token=token, action_id=action_id,
-                                              operation=kind, resource=resource)
-                meta["approval"] = why
-                if ok:
-                    verdict = GuardVerdict(decision="allow", reason=f"human approval consumed ({why})",
-                                           severity=verdict.severity, correlation_id=verdict.correlation_id,
-                                           explanation_id=verdict.explanation_id, raw=verdict.raw)
-                    meta["guard"] = "allow_after_approval"
-                else:
-                    self._record(tool=tool_name, state="blocked_approval_invalid", **meta)
-                    return False, f"Ma'at approval rejected: {why}", {**meta, "state": "blocked_approval_invalid"}
-            else:
+                verdict = GuardVerdict(decision="allow", reason=f"operator approval bound to {action_id}/{attempt_id} ({why})",
+                                       severity=verdict.severity, correlation_id=verdict.correlation_id,
+                                       explanation_id=verdict.explanation_id, raw=verdict.raw)
+                meta["guard"] = "allow_after_approval"
+            elif why == "no approval presented":
                 self._record(tool=tool_name, state=STATE_PENDING, **meta)
                 return False, (f"Ma'at requires human approval for {kind}/{resource} "
-                               f"({verdict.reason}); action held as {action_id}"), {**meta, "state": STATE_PENDING}
+                               f"({verdict.reason}); action held as {action_id} attempt {attempt_id}"), {**meta, "state": STATE_PENDING}
+            else:
+                self._record(tool=tool_name, state="blocked_approval_invalid", **meta)
+                return False, f"Ma'at approval rejected: {why}", {**meta, "state": "blocked_approval_invalid"}
 
         # 2. allow ⇒ broker eligibility, never direct execution
         try:
             release: Release = self.broker.release(
                 action_id=action_id, correlation_id=correlation_id, actor_id=self.config.actor_id,
                 operation=kind, resource=resource, params=args,
-                guard_correlation_id=verdict.correlation_id)
+                guard_correlation_id=verdict.correlation_id, attempt_id=attempt_id)
         except BrokerUnavailable as exc:
             meta["error"] = str(exc)
             self._record(tool=tool_name, state=STATE_BROKER_FAIL, **meta)
@@ -188,11 +184,64 @@ class MaatAdapterV2:
         meta.update(released=True, receipt=release.receipt_id, receiptStatus=release.status,
                     attempt=getattr(release, "attempt_id", ""))
         if kind in WRITE_KINDS and release.receipt_id and getattr(release, "attempt_id", ""):
+            _auth = ((release.raw.get("result") or {}).get("authorization") or {}) if isinstance(release.raw, dict) else {}
             self._pending_settle = {"tool": tool_name, "authorization_id": release.receipt_id,
                                     "attempt_id": release.attempt_id, "action_id": action_id,
-                                    "correlation_id": correlation_id, "path": resource}
+                                    "correlation_id": correlation_id, "path": resource,
+                                    "mode": _auth.get("mode"), "sha256": _auth.get("contentSha256"),
+                                    "bytes": _auth.get("bytes")}
         self._record(tool=tool_name, state=STATE_EXECUTE, **meta)
         return True, f"released by Ma'at broker ({release.status} {release.receipt_id})", {**meta, "state": STATE_EXECUTE}
+
+    def _delivered_approval(self, args: dict[str, Any], *, action_id: str, attempt_id: str,
+                            kind: str, resource: str) -> tuple[str, str]:
+        """Approval presented by the operator for THIS action and THIS attempt.
+
+        The grant is created and consumed by the operator outside the agent boundary
+        (root-owned store, /usr/local/sbin/maat-approve, launcher consumption); the
+        adapter only verifies that the delivered record names this exact
+        action, attempt and resource. No wildcard, no self-service authority.
+        """
+        raw = args.get("approval_token")
+        payload: dict[str, Any] = {}
+        if isinstance(raw, dict):
+            payload = raw
+        elif raw:
+            return str(raw), "approval presented as a bare token (unbound) is not accepted"
+        else:
+            tf = os.environ.get("MAAT_APPROVAL_TOKEN_FILE")
+            if tf and os.path.exists(tf):
+                try:
+                    payload = json.loads(Path(tf).read_text(encoding="utf-8"))
+                except ValueError:
+                    return "", "approval record unreadable"
+        if not payload:
+            return "", "no approval presented"
+        if payload.get("action_id") != action_id:
+            return "", "approval bound to a different action"
+        if payload.get("attempt_id") != attempt_id:
+            return "", "approval bound to a different execution attempt"
+        if payload.get("resource") != resource:
+            return "", "approval bound to a different resource"
+        tok = payload.get("token")
+        if not tok:
+            return "", "approval record has no token"
+        # Authenticity: the record must carry a signature by the operator's key.
+        # The private key never leaves /etc/maat/approvals (root 0600); this process
+        # only holds the public half, so a self-written record cannot pass.
+        try:
+            import base64 as _b64
+            from cryptography.hazmat.primitives import serialization as _ser
+            pub_path = os.environ.get("MAAT_APPROVAL_PUBKEY", "/etc/maat/pilot/approval-signing.pub")
+            pub = _ser.load_pem_public_key(Path(pub_path).read_bytes())
+            body = {"token": tok, "action_id": payload.get("action_id"),
+                    "attempt_id": payload.get("attempt_id"), "actor": payload.get("actor"),
+                    "operation": payload.get("operation"), "resource": payload.get("resource")}
+            signed = json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+            pub.verify(_b64.b64decode(str(payload.get("signature") or "").encode()), signed)
+        except Exception as exc:
+            return "", f"approval record not signed by the operator ({type(exc).__name__})"
+        return str(tok), "operator approval matches action, attempt and resource (signature verified)"
 
     # hooks
     def pre_tool_call(self, tool_name: str = "", args: Any = None, **_: Any) -> dict[str, str] | None:
@@ -215,14 +264,34 @@ class MaatAdapterV2:
                     self._record(tool=tool_name, state="settle_skipped_no_effect",
                                  actionId=pending["action_id"])
                     return None
+                # the authorization names the required mode; the agent's own writer
+                # (0644 under umask 002) does not honour it, so conform the artifact
+                # to the authorised mode BEFORE settling, then verify the artifact
+                # actually matches what was authorised.
+                want_mode = pending.get("mode")
+                if want_mode is not None:
+                    want_int = want_mode if isinstance(want_mode, int) else int(str(want_mode), 8)
+                    if (st.st_mode & 0o7777) != want_int:
+                        try:
+                            os.chmod(p, want_int)
+                        except OSError as exc:
+                            self._record(tool=tool_name, state="settle_mode_denied",
+                                         actionId=pending["action_id"], error=str(exc)[:160])
+                            return None
+                        st = os.stat(p)
                 import hashlib as _h
                 with open(p, "rb") as fh:
                     digest = _h.sha256(fh.read()).hexdigest()
+                if pending.get("sha256") and digest != pending["sha256"]:
+                    self._record(tool=tool_name, state="settle_refused_artifact_mismatch",
+                                 actionId=pending["action_id"], actual=digest[:16],
+                                 authorised=str(pending["sha256"])[:16])
+                    return None
                 reply = self.broker.settle(
                     pending["authorization_id"], attempt_id=pending["attempt_id"],
                     action_id=pending["action_id"], correlation_id=pending["correlation_id"],
                     outcome="written", sha256=digest, bytes_written=st.st_size,
-                    mode=st.st_mode & 0o7777, uid=st.st_uid, gid=st.st_gid, nlink=st.st_nlink)
+                    mode=int(st.st_mode & 0o777), uid=st.st_uid, gid=st.st_gid, nlink=st.st_nlink)
                 res = reply.get("result") if isinstance(reply.get("result"), dict) else {}
                 stt = res.get("settlement") if isinstance(res.get("settlement"), dict) else {}
                 self._record(tool=tool_name, state="settled", actionId=pending["action_id"],

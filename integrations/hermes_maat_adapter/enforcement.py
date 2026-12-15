@@ -75,11 +75,6 @@ class ApprovalLedger:
     exactly once, before its expiry. A replayed token, a token presented for a
     different actionId, or an expired token is refused.
 
-    action_id="" or "*" is an operator *pre-approval*: it binds to the actionId
-    of the first action that consumes it, so an operator can authorise a
-    specific operation+resource before the agent knows its actionId. The binding
-    is recorded in the consume row, so the token stays single-use and cannot be
-    transferred to another action.
     """
 
     def __init__(self, path: str = DEFAULT_LEDGER) -> None:
@@ -102,6 +97,8 @@ class ApprovalLedger:
 
     def register(self, *, action_id: str, operation: str, resource: str,
                  approved_by: str, ttl_seconds: int = 900) -> Approval:
+        if not action_id or action_id in {"*"}:
+            raise ValueError("approval must be bound to one exact actionId (wildcards are not authority)")
         token = hashlib.sha256(f"{action_id}:{operation}:{resource}:{time.time_ns()}".encode()).hexdigest()[:32]
         row = {"record": "grant", "token": token, "action_id": action_id, "operation": operation,
                "resource": resource, "approved_by": approved_by,
@@ -121,8 +118,7 @@ class ApprovalLedger:
         grant = grants[0]
         if any(r.get("record") == "consume" and r.get("token") == token for r in rows):
             return False, "approval token already consumed (replay refused)"
-        bound = grant.get("action_id")
-        if bound not in ("", "*", None) and bound != action_id:
+        if grant.get("action_id") != action_id:
             return False, "approval bound to a different actionId (transfer refused)"
         if grant.get("operation") != operation or grant.get("resource") != resource:
             return False, "approval bound to different operation/resource"
