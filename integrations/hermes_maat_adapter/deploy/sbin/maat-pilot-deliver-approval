@@ -1,0 +1,50 @@
+#!/usr/bin/python3
+"""Launcher helper (root): deliver at most ONE unconsumed, unexpired operator grant
+into the pilot's approval drop, and mark it consumed in the root-owned store.
+
+Prints "<action_id> <attempt_id>" on success (empty otherwise).
+"""
+import json, os, pwd, sys, time
+
+STORE = "/etc/maat/approvals/hermes.jsonl"
+DROP = "/var/lib/maat/agents/hermes/approvals/active-token"
+ACTOR = "hermes-pilot"
+
+
+def rows():
+    if not os.path.exists(STORE):
+        return []
+    return [json.loads(l) for l in open(STORE, encoding="utf-8") if l.strip()]
+
+
+def main():
+    rs = rows()
+    consumed = {r["token"] for r in rs if r.get("record") == "consume"}
+    revoked = {r["token"] for r in rs if r.get("record") == "revoke"}
+    live = [r for r in rs if r.get("record") == "grant"
+            and r.get("actor") == ACTOR and r["token"] not in consumed
+            and r["token"] not in revoked and r["expires_at"] > time.time()]
+    if os.path.exists(DROP):
+        os.unlink(DROP)
+    if len(live) != 1:
+        if len(live) > 1:
+            sys.stderr.write("maat-deliver: %d live grants — ambiguous, nothing delivered\n" % len(live))
+        return
+    g = live[0]
+    with open(STORE, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"record": "consume", "token": g["token"], "action_id": g["action_id"],
+                             "attempt_id": g["attempt_id"], "consumed_at": time.time()}) + "\n")
+    payload = {"token": g["token"], "action_id": g["action_id"], "attempt_id": g["attempt_id"],
+               "resource": g["resource"], "actor": g["actor"], "operation": g["operation"],
+               "signature": g.get("signature", "")}
+    os.makedirs(os.path.dirname(DROP), exist_ok=True)
+    with open(DROP, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(payload))
+    u = pwd.getpwnam("maat-hermes")
+    os.chown(DROP, u.pw_uid, u.pw_gid)
+    os.chmod(DROP, 0o400)
+    print(g["action_id"], g["attempt_id"])
+
+
+if __name__ == "__main__":
+    main()

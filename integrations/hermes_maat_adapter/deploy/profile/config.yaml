@@ -1,0 +1,19 @@
+model:
+  provider: strata-local
+  default: qwen3.8-flash-next-iq3_s
+  base_url: http://127.0.0.1:8080/v1
+  api_key: 151378c741464241b533a91511249298ed882d838900f0aef822b90587f032c2
+providers:
+  strata-local:
+    name: strata-local
+    base_url: http://127.0.0.1:8080/v1
+    api_key: 151378c741464241b533a91511249298ed882d838900f0aef822b90587f032c2
+    request_timeout_seconds: 900
+plugins:
+  enabled:
+    - maat-governance
+  disabled: []
+agent:
+  max_turns: 4
+terminal:
+  timeout: 30

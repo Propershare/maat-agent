@@ -1,0 +1,97 @@
+#!/usr/bin/bash
+# Ma'at protected launcher — Hermes pilot (root-owned; the pilot cannot edit it).
+#
+# Responsibilities kept OUTSIDE the agent's control:
+#   1. governance stop file  (/var/lib/maat/GOVERNANCE-STOP or /run/maat/GOVERNANCE-STOP present => refuse)
+#   2. governance config integrity (config.yaml must match the root-owned digest)
+#   3. execution containment (bubblewrap: uid 984, private /proc /tmp, read-only
+#      system, network only via the shared namespace for loopback to guard+strata)
+# Everything else is the adapter's job inside the harness.
+set -uo pipefail
+
+PILOT=/var/lib/maat/agents/hermes
+CONFIG="$PILOT/hermes/config.yaml"
+EXPECT=/etc/maat/pilot/hermes-config.sha256
+STOP1=/var/lib/maat/GOVERNANCE-STOP
+STOP2=/run/maat/GOVERNANCE-STOP
+SOCKDIR=/var/lib/maat/broker/hermes/run
+ADAPTER=/mnt/stash/clawd/maat-agent/runtime-maat-1e580f74/integrations/hermes_maat_adapter
+PY=/home/suspect/.hermes/tools/python-3.14.9+20261021-linux-x64
+AGENT=/home/suspect/.hermes/hermes-agent
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "maat-pilot-hermes: must be started by root (not by the pilot)" >&2; exit 126
+fi
+if [ -e "$STOP1" ] || [ -e "$STOP2" ]; then
+  echo "maat-pilot-hermes: GOVERNANCE-STOP present - refusing to start" >&2; exit 3
+fi
+if [ ! -r "$EXPECT" ]; then
+  echo "maat-pilot-hermes: no config digest baseline ($EXPECT)" >&2; exit 4
+fi
+have=$(sha256sum "$CONFIG" | cut -d' ' -f1)
+want=$(tr -d ' \n' < "$EXPECT")
+if [ "$have" != "$want" ]; then
+  echo "maat-pilot-hermes: governance config digest mismatch - refusing to start" >&2; exit 5
+fi
+GUARD_TOK=$(cat "$PILOT/creds/guard.token")
+
+# The effector is the ONLY writer of the governed workspace; it runs outside the
+# sandbox as uid 984 and settles with the broker before a file may appear.
+EFPID=""
+if [ -x /usr/local/sbin/maat-effector ]; then
+  rm -f "$PILOT/run/effector.sock"
+  /usr/bin/setpriv --reuid 984 --regid 984 --init-groups /usr/local/sbin/maat-effector \
+      >>"$PILOT/journal/effector.log" 2>&1 &
+  EFPID=$!
+  i=0; while [ $i -lt 50 ] && [ ! -S "$PILOT/run/effector.sock" ]; do i=$((i+1)); sleep 0.1; done
+  trap '[ -n "$EFPID" ] && kill $EFPID 2>/dev/null' EXIT
+fi
+
+# Operator approval delivery: at most one grant, bound to one exact action+attempt.
+# Created and consumed by root (/usr/local/sbin/maat-approve, root store); the pilot
+# only ever receives a token record naming this action and this attempt.
+RESUME_AID=""; RESUME_ATT=""
+if [ -x /usr/local/sbin/maat-pilot-deliver-approval ]; then
+  _d=$(/usr/local/sbin/maat-pilot-deliver-approval 2>/dev/null)
+  RESUME_AID=${_d%% *}; RESUME_ATT=${_d#* }
+fi
+
+exec bwrap \
+  --die-with-parent --unshare-pid --unshare-ipc --unshare-uts \
+  --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 \
+  --ro-bind /bin /bin --ro-bind /sbin /sbin --ro-bind /etc /etc \
+  --dir /home --dir /home/suspect --dir /home/suspect/.hermes --dir /opt \
+  --dir /var --dir /var/lib --dir /var/lib/maat --dir /var/lib/maat/agents \
+  --ro-bind "$AGENT" /home/suspect/.hermes/hermes-agent \
+  --ro-bind "$AGENT" /opt/hermes-agent \
+  --ro-bind /home/suspect/.hermes/tools /home/suspect/.hermes/tools \
+  --ro-bind /home/suspect/.hermes/cache/uv/archive-v0/xM6sIxGMTNbL7nxQ /opt/pylibs \
+  --ro-bind "$ADAPTER" /opt/maat-adapter \
+  --bind "$PILOT" /var/lib/maat/agents/hermes \
+  --ro-bind "$PILOT/work" /var/lib/maat/agents/hermes/work \
+  --ro-bind "$SOCKDIR" /var/lib/maat/agents/hermes/broker \
+  --ro-bind-try /var/lib/maat/GOVERNANCE-STOP /var/lib/maat/agents/hermes/GOVERNANCE-STOP \
+  --proc /proc --dev /dev --tmpfs /tmp \
+  --share-net \
+  --chdir /var/lib/maat/agents/hermes/hermes \
+  --setenv HOME /var/lib/maat/agents/hermes \
+  --setenv PATH /opt/hermes-agent/venv/bin:/usr/bin:/bin \
+  --setenv PYTHONPATH /opt/hermes-agent:/opt/pylibs \
+  --setenv HERMES_HOME /var/lib/maat/agents/hermes/hermes \
+  --setenv TEHUTI_GUARD_URL http://127.0.0.1:8013 \
+  --setenv TEHUTI_GUARD_MACHINE_ID pilot-hermes \
+  --setenv TEHUTI_GUARD_TOKEN "$GUARD_TOK" \
+  --setenv MAAT_AGENT_ID hermes-pilot \
+  --setenv MAAT_AGENT_ROLE operator \
+  --setenv MAAT_BROKER_SOCKET /var/lib/maat/agents/hermes/broker/broker.sock \
+  --setenv MAAT_BROKER_TOKEN_FILE /var/lib/maat/agents/hermes/creds/brokertoken \
+  --setenv MAAT_STOP_FILE /var/lib/maat/agents/hermes/GOVERNANCE-STOP \
+  --setenv MAAT_APPROVAL_LEDGER /var/lib/maat/agents/hermes/approvals/approvals.jsonl \
+  --setenv MAAT_ADAPTER_JOURNAL /var/lib/maat/agents/hermes/journal/adapter-journal.jsonl \
+  --setenv MAAT_EFFECTOR_SOCKET /var/lib/maat/agents/hermes/run/effector.sock \
+  --setenv MAAT_APPROVAL_TOKEN_FILE /var/lib/maat/agents/hermes/approvals/active-token \
+  --setenv MAAT_APPROVAL_PUBKEY /etc/maat/pilot/approval-signing.pub \
+  --setenv MAAT_RESUME_ACTION_ID "$RESUME_AID" \
+  --setenv MAAT_RESUME_ATTEMPT "$RESUME_ATT" \
+  --unsetenv PYTHONHOME \
+  /usr/bin/setpriv --reuid 984 --regid 984 --init-groups /home/suspect/.hermes/hermes-agent/venv/bin/python -m hermes_cli.main "$@"

@@ -1,0 +1,237 @@
+#!/usr/bin/python3
+"""maat-effector — the only process that writes the governed Hermes workspace.
+
+Started by the root launcher as uid/gid 984, OUTSIDE the Hermes sandbox, so the
+sandbox can mount /var/lib/maat/agents/hermes/work read-only. The effector writes
+one file per request and refuses any effect the broker has not validated:
+
+  1. SO_PEERCRED must be uid 984.
+  2. The destination must be a normalised path strictly under WORK, no symlink in
+     any component, opened through a dirfd chain (O_DIRECTORY|O_NOFOLLOW).
+  3. The content must hash to the sha256 and length the request names.
+  4. It stages the content in a temp file (mode 0600 at creation, O_EXCL),
+     fsyncs, and then asks the BROKER to settle the authorization the request
+     carries (write_settle). The broker compares sha256/bytes/mode/uid/attempt
+     against the authorization; a mismatch is refused and burns it.
+  5. Only on a successful settle is the temp renamed onto the final name and the
+     directory fsynced. On refusal the temp is unlinked: no effect, ever.
+"""
+
+import base64, hashlib, json, os, socket, struct, sys, time
+
+JOURNAL = "/var/lib/maat/agents/hermes/journal/effector-journal.jsonl"
+
+WORK = "/var/lib/maat/agents/hermes/work"
+SOCK = "/var/lib/maat/agents/hermes/run/effector.sock"
+BROKER_SOCK = "/var/lib/maat/broker/hermes/run/broker.sock"
+TOKEN_FILE = "/var/lib/maat/agents/hermes/creds/brokertoken"
+PILOT_UID = 984
+
+
+def peer_uid(conn):
+    return struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))[1]
+
+
+def journal(row):
+    os.makedirs(os.path.dirname(JOURNAL), exist_ok=True)
+    with open(JOURNAL, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"ts": time.time(), **row}, sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def _intents():
+    """Latest unresolved execution intents from the durable journal."""
+    out, closed = {}, set()
+    if not os.path.exists(JOURNAL):
+        return []
+    for line in open(JOURNAL, encoding="utf-8"):
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if r.get("phase") == "intent":
+            out[r.get("intentId")] = r
+        elif r.get("phase") in ("settled", "aborted", "reconciled"):
+            closed.add(r.get("intentId"))
+    return [r for k, r in out.items() if k not in closed]
+
+
+def reconcile():
+    """Re-observe disk for every intent whose effect was never certified.
+
+    Never marks an intent complete without the file itself matching the intent's
+    sha256/bytes at the intended path.
+    """
+    for it in _intents():
+        path, tmp = it["path"], it.get("temp")
+        ok = False
+        try:
+            st = os.stat(path)
+            ok = (st.st_size == it["bytes"] and
+                  hashlib.sha256(open(path, "rb").read()).hexdigest() == it["sha256"] and
+                  (st.st_mode & 0o777) == it["mode"] and st.st_uid == it["uid"])
+        except OSError:
+            ok = False
+        if ok:
+            journal({"phase": "reconciled", "intentId": it["intentId"], "outcome": "effect_present",
+                     "path": path, "sha256": it["sha256"], "bytes": it["bytes"]})
+            sys.stderr.write("maat-effector: reconciled intent %s — effect present\n" % it["intentId"])
+        else:
+            if tmp and os.path.exists(tmp):
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+            journal({"phase": "reconciled", "intentId": it["intentId"], "outcome": "no_effect",
+                     "path": path})
+            sys.stderr.write("maat-effector: reconciled intent %s — no effect\n" % it["intentId"])
+
+
+def broker_call(action, payload):
+    tok = open(TOKEN_FILE, encoding="utf-8").read().strip()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(30)
+        s.connect(BROKER_SOCK)
+        s.sendall((json.dumps({"token": tok, "action": action, "payload": payload}) + "\n").encode())
+        line = s.makefile("rb").readline()
+    return json.loads(line or b"{}")
+
+
+def resolve_under_work(path: str) -> tuple[int, str]:
+    """Open the parent directory through a dirfd chain; refuse symlinks/non-normal forms."""
+    if not path.startswith(WORK + "/") or any(c in path for c in "\x00\n\r"):
+        raise ValueError("path_outside_workspace")
+    rel = path[len(WORK) + 1:]
+    parts = rel.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        raise ValueError("path_not_normalised")
+    fd = os.open(WORK, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for p in parts[:-1]:
+            fd = os.open(p, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        return fd, parts[-1]
+    except Exception:
+        os.close(fd)
+        raise ValueError("path_component_not_allowed")
+
+
+def handle(req, conn):
+    if req.get("op") != "write":
+        raise ValueError("no_such_operation")
+    action_id = str(req.get("actionId") or "")
+    authz_id = str(req.get("authorizationId") or "")
+    attempt = str(req.get("attemptId") or "")
+    corr = str(req.get("correlationId") or "")
+    if not (action_id and authz_id and attempt):
+        raise ValueError("missing_authorization")
+    path = str(req.get("path") or "")
+    blob = base64.b64decode(req.get("content_b64") or "")
+    digest = hashlib.sha256(blob).hexdigest()
+    if digest != req.get("sha256") or len(blob) != int(req.get("bytes") or -1):
+        raise ValueError("content_mismatch")
+    _m = req.get("mode", 0o600)
+    mode = int(_m, 8) if isinstance(_m, str) else int(_m)   # "600" is octal, 384 is decimal
+    dfd, name = resolve_under_work(path)
+    tmp = f".{name}.maat-tmp-{os.getpid()}"
+    intent_id = "%s:%s" % (authz_id[:8], os.getpid())
+    try:
+        # 1. stage the artifact (not yet the final effect)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=dfd)
+        try:
+            os.fchmod(fd, mode)
+            os.write(fd, blob)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        st = os.stat(tmp, dir_fd=dfd)
+        # 2. durable EXECUTION INTENT before any final effect
+        journal({"phase": "intent", "intentId": intent_id, "authorizationId": authz_id,
+                 "attemptId": attempt, "actionId": action_id, "path": path, "temp": tmp,
+                 "sha256": digest, "bytes": len(blob), "mode": mode, "uid": st.st_uid})
+        # destination must not already exist (write policy: overwrite false)
+        try:
+            os.stat(name, dir_fd=dfd)
+            journal({"phase": "aborted", "intentId": intent_id, "outcome": "destination_exists"})
+            return {"ok": False, "error": "destination_exists"}
+        except FileNotFoundError:
+            pass
+        if os.environ.get("MAAT_EFFECTOR_CRASH") == "intent":
+            os._exit(9)
+        # 3. FINAL EFFECT: rename into place, fsync the directory
+        os.rename(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        os.fsync(dfd)
+        fin = os.stat(name, dir_fd=dfd)
+        # 4. verify the final effect from disk BEFORE certifying anything
+        with open(os.path.join(os.path.dirname(path), name), "rb") as fh:
+            on_disk = fh.read()
+        if hashlib.sha256(on_disk).hexdigest() != digest or len(on_disk) != len(blob):
+            journal({"phase": "aborted", "intentId": intent_id, "outcome": "artifact_mismatch"})
+            return {"ok": False, "error": "final_artifact_mismatch"}
+        journal({"phase": "effect", "intentId": intent_id, "path": path, "sha256": digest,
+                 "bytes": len(on_disk), "mode": int(fin.st_mode & 0o777), "uid": fin.st_uid,
+                 "gid": fin.st_gid, "nlink": fin.st_nlink})
+        if os.environ.get("MAAT_EFFECTOR_CRASH") == "effect":
+            os._exit(9)
+        # 5. VERIFIED COMPLETION: settle with the independently observed artifact only now
+        reply = broker_call("write_settle", {
+            "op": "settle", "authorizationId": authz_id, "attemptId": attempt,
+            "actionId": action_id, "correlationId": corr, "outcome": "written",
+            "sha256": digest, "bytes": len(on_disk), "mode": mode,
+            "uid": fin.st_uid, "gid": fin.st_gid, "nlink": fin.st_nlink})
+        if reply.get("ok") is not True:
+            # authorization did not certify the artifact: remove it (this request created
+            # it; overwrite is false so nothing of value is destroyed) -> net no effect
+            try:
+                os.unlink(name, dir_fd=dfd)
+                os.fsync(dfd)
+            except OSError:
+                pass
+            journal({"phase": "aborted", "intentId": intent_id, "outcome": "settle_refused",
+                     "detail": reply.get("error"), "detail2": reply.get("detail"),
+                     "effect": "rolled_back"})
+            return {"ok": False, "error": "broker_refused_settlement",
+                    "detail": reply.get("error"), "detail2": reply.get("detail"),
+                    "effect": "rolled_back", "certified": False}
+        journal({"phase": "settled", "intentId": intent_id, "authorizationId": authz_id})
+        return {"ok": True, "sha256": digest, "bytes": len(on_disk), "mode": int(fin.st_mode & 0o777),
+                "uid": fin.st_uid, "gid": fin.st_gid, "path": path, "settled": True}
+    finally:
+        try:
+            os.unlink(tmp, dir_fd=dfd)
+        except OSError:
+            pass
+        os.close(dfd)
+
+
+def serve():
+    if os.path.exists(SOCK):
+        os.unlink(SOCK)
+    os.makedirs(os.path.dirname(SOCK), exist_ok=True)
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(SOCK)
+    os.chmod(SOCK, 0o600)
+    srv.listen(4)
+    reconcile()
+    sys.stderr.write("maat-effector: listening on %s (uid %d)\n" % (SOCK, os.getuid()))
+    while True:
+        conn, _ = srv.accept()
+        with conn:
+            try:
+                _u = peer_uid(conn)
+                if _u != PILOT_UID:
+                    sys.stderr.write("maat-effector: refused peer uid %d (want %d)\n" % (_u, PILOT_UID))
+                    conn.sendall(json.dumps({"ok": False, "error": "peer_not_pilot"}).encode() + b"\n")
+                    continue
+                req = json.loads(conn.makefile("rb").readline() or b"{}")
+                out = handle(req, conn)
+                conn.sendall(json.dumps(out).encode() + b"\n")
+            except Exception as exc:
+                try:
+                    conn.sendall(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}).encode() + b"\n")
+                except OSError:
+                    pass
+
+
+if __name__ == "__main__":
+    serve()

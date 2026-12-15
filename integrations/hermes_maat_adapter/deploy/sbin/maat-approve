@@ -1,0 +1,88 @@
+#!/usr/bin/python3
+"""maat-approve — operator tool: grant ONE governed action for the Hermes pilot.
+
+Runs as root. The grant store lives outside the agent's writable boundary
+(/etc/maat/approvals/hermes.jsonl, root:root 0600). Each grant is bound to the
+exact actor, action, attempt and resource, is single-use, and expires.
+"""
+from __future__ import annotations
+import argparse, base64, hashlib, json, os, sys, time
+from cryptography.hazmat.primitives import serialization
+
+STORE = "/etc/maat/approvals/hermes.jsonl"
+
+
+def _rows():
+    if not os.path.exists(STORE):
+        return []
+    return [json.loads(l) for l in open(STORE, encoding="utf-8") if l.strip()]
+
+
+def _append(row):
+    os.makedirs(os.path.dirname(STORE), exist_ok=True)
+    with open(STORE, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row, sort_keys=True) + "\n")
+    os.chmod(STORE, 0o600)
+
+
+def _root():
+    if os.geteuid() != 0:
+        sys.exit("maat-approve: must be run by root (the operator)")
+
+
+def grant(a):
+    _root()
+    if not a.action_id or a.action_id in {"*", "any"}:
+        sys.exit("maat-approve: a wildcard actionId is not authority")
+    if not a.attempt:
+        sys.exit("maat-approve: --attempt is required (bind the exact execution attempt)")
+    token = hashlib.sha256(f"{a.action_id}:{a.attempt}:{a.resource}:{time.time_ns()}".encode()).hexdigest()[:32]
+    resource = os.path.realpath(a.resource) if os.path.exists(a.resource) else a.resource
+    body = {"token": token, "action_id": a.action_id, "attempt_id": a.attempt,
+            "actor": a.actor, "operation": a.operation, "resource": resource}
+    signed = json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+    key = serialization.load_pem_private_key(open("/etc/maat/approvals/hermes-signing.key", "rb").read(), password=None)
+    row = {"record": "grant", **body, "signature": base64.b64encode(key.sign(signed)).decode(),
+           "approved_by": a.approved_by, "expires_at": time.time() + a.ttl, "ts": time.time()}
+    _append(row)
+    print(f"granted {token}  action={a.action_id}  attempt={a.attempt}  resource={row['resource']}  ttl={a.ttl}s")
+
+
+def list_grants(_a):
+    _root()
+    now = time.time()
+    for r in _rows():
+        if r.get("record") == "grant":
+            print(f"{r['token']}  {'expired' if r['expires_at'] < now else 'active'}  action={r['action_id']} attempt={r['attempt_id']} resource={r['resource']}")
+        else:
+            print(f"{r.get('token')}  {r.get('record','').upper()}  at={r.get('consumed_at') or r.get('at')}")
+
+
+def revoke(a):
+    _root()
+    _append({"record": "revoke", "token": a.token, "at": time.time()})
+    print("revoked")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="maat-approve")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    g = sub.add_parser("grant")
+    g.add_argument("--action-id", required=True)
+    g.add_argument("--attempt", required=True)
+    g.add_argument("--resource", required=True)
+    g.add_argument("--actor", default="hermes-pilot")
+    g.add_argument("--operation", default="write")
+    g.add_argument("--approved-by", default="imhotep")
+    g.add_argument("--ttl", type=int, default=600)
+    g.set_defaults(fn=grant)
+    sub.add_parser("list").set_defaults(fn=list_grants)
+    r = sub.add_parser("revoke")
+    r.add_argument("--token", required=True)
+    r.set_defaults(fn=revoke)
+    a = ap.parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()
