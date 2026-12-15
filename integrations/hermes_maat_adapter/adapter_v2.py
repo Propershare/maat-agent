@@ -117,9 +117,32 @@ class MaatAdapterV2:
         args = args or {}
         surface, kind, risk = classify(tool_name)
         resource = str(args.get("path") or args.get("file_path") or args.get("command") or tool_name)
-        action_id = os.environ.get("MAAT_RESUME_ACTION_ID") or str(uuid.uuid4())
-        attempt_id = (os.environ.get("MAAT_RESUME_ATTEMPT")
-                      or f"hermes:{action_id}:{uuid.uuid4().hex[:8]}")
+        action_id = os.environ.get("MAAT_RESUME_ACTION_ID") or ""
+        attempt_id = os.environ.get("MAAT_RESUME_ATTEMPT") or ""
+        if not action_id:
+            # Asynchronous operator approval: the grant may be delivered to a RUNNING
+            # gateway (active-token) after the call was held. Adopt that exact action
+            # only when the delivered record names a resource identical to this call
+            # and a held (pending_human_approval) record exists for that action, so an
+            # unrelated tool invocation can never consume the pending approval.
+            try:
+                _tf = os.environ.get("MAAT_APPROVAL_TOKEN_FILE")
+                _jp = os.environ.get("MAAT_ADAPTER_JOURNAL")
+                if _tf and _jp and os.path.exists(_tf):
+                    _p = json.loads(Path(_tf).read_text(encoding="utf-8"))
+                    _aid, _att = _p.get("action_id"), _p.get("attempt_id")
+                    if _aid and _att and _p.get("resource") == resource:
+                        with open(_jp, encoding="utf-8") as _jf:
+                            _held = any(
+                                json.loads(_l).get("actionId") == _aid
+                                and json.loads(_l).get("state") == "pending_human_approval"
+                                for _l in _jf if _l.strip())
+                        if _held:
+                            action_id, attempt_id = _aid, _att
+            except Exception:
+                pass
+        action_id = action_id or str(uuid.uuid4())
+        attempt_id = attempt_id or f"hermes:{action_id}:{uuid.uuid4().hex[:8]}"
         correlation_id = str(uuid.uuid4())
         meta: dict[str, Any] = {"surface": surface, "kind": kind, "risk": risk,
                                 "resource": resource, "actionId": action_id,
