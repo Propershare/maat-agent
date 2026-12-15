@@ -59,7 +59,11 @@ def classify(tool_name: str) -> tuple[str, str, str]:
     return "native_tools", "write", "high"  # unknown ⇒ consequential
 
 
+WRITE_KINDS = frozenset({"write", "file_write", "write_file"})
+
 @dataclass
+
+
 class AdapterConfig:
     enabled: bool = True
     journal_path: str = "~/.maat/hermes-adapter-journal.jsonl"
@@ -98,6 +102,7 @@ class MaatAdapterV2:
         self.journal = Path(os.path.expanduser(self.config.journal_path))
         self.stop = EmergencyStop(self.config.stop_path)
         self.ledger = ApprovalLedger(self.config.ledger_path)
+        self._pending_settle: dict[str, Any] | None = None
 
     def _record(self, **f: Any) -> None:
         try:
@@ -182,6 +187,10 @@ class MaatAdapterV2:
 
         meta.update(released=True, receipt=release.receipt_id, receiptStatus=release.status,
                     attempt=getattr(release, "attempt_id", ""))
+        if kind in WRITE_KINDS and release.receipt_id and getattr(release, "attempt_id", ""):
+            self._pending_settle = {"tool": tool_name, "authorization_id": release.receipt_id,
+                                    "attempt_id": release.attempt_id, "action_id": action_id,
+                                    "correlation_id": correlation_id, "path": resource}
         self._record(tool=tool_name, state=STATE_EXECUTE, **meta)
         return True, f"released by Ma'at broker ({release.status} {release.receipt_id})", {**meta, "state": STATE_EXECUTE}
 
@@ -196,4 +205,30 @@ class MaatAdapterV2:
 
     def post_tool_call(self, tool_name: str = "", args: Any = None, result: Any = None, **_: Any) -> None:
         self._record(tool=tool_name, state="post_tool_call", resultType=type(result).__name__)
+        pending = self._pending_settle
+        if pending and pending.get("tool") == tool_name:
+            self._pending_settle = None
+            try:
+                p = os.path.expanduser(pending["path"])
+                st = os.stat(p) if os.path.exists(p) else None
+                if st is None:
+                    self._record(tool=tool_name, state="settle_skipped_no_effect",
+                                 actionId=pending["action_id"])
+                    return None
+                import hashlib as _h
+                with open(p, "rb") as fh:
+                    digest = _h.sha256(fh.read()).hexdigest()
+                reply = self.broker.settle(
+                    pending["authorization_id"], attempt_id=pending["attempt_id"],
+                    action_id=pending["action_id"], correlation_id=pending["correlation_id"],
+                    outcome="written", sha256=digest, bytes_written=st.st_size,
+                    mode=st.st_mode & 0o7777, uid=st.st_uid, gid=st.st_gid, nlink=st.st_nlink)
+                res = reply.get("result") if isinstance(reply.get("result"), dict) else {}
+                stt = res.get("settlement") if isinstance(res.get("settlement"), dict) else {}
+                self._record(tool=tool_name, state="settled", actionId=pending["action_id"],
+                             settledState=stt.get("state"), settledOutcome=stt.get("outcome"),
+                             ok=reply.get("ok"))
+            except Exception as exc:  # never let a settlement bug look like success
+                self._record(tool=tool_name, state="settle_failed", actionId=pending["action_id"],
+                             error=str(exc)[:200])
         return None
