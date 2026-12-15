@@ -60,6 +60,7 @@ exec bwrap \
   --die-with-parent --unshare-pid --unshare-ipc --unshare-uts \
   --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 \
   --ro-bind /bin /bin --ro-bind /sbin /sbin --ro-bind /etc /etc \
+  --ro-bind /run/systemd/resolve /run/systemd/resolve \
   --dir /home --dir /home/suspect --dir /home/suspect/.hermes --dir /opt \
   --dir /var --dir /var/lib --dir /var/lib/maat --dir /var/lib/maat/agents \
   --ro-bind "$AGENT" /home/suspect/.hermes/hermes-agent \
