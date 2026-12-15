@@ -14,6 +14,7 @@ unclassified tools are consequential by default.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
@@ -183,6 +184,26 @@ class MaatAdapterV2:
 
         meta.update(released=True, receipt=release.receipt_id, receiptStatus=release.status,
                     attempt=getattr(release, "attempt_id", ""))
+        if kind in WRITE_KINDS and os.environ.get("MAAT_EFFECTOR_SOCKET"):
+            _auth = ((release.raw.get("result") or {}).get("authorization") or {}) if isinstance(release.raw, dict) else {}
+            _content = args.get("content")
+            if not isinstance(_content, str):
+                _content = ""
+            _ok, _why, _em = self._effector_write(
+                path=resource, content=_content, mode=_auth.get("mode", "600"),
+                action_id=action_id, attempt_id=attempt_id, authorization_id=release.receipt_id,
+                correlation_id=correlation_id)
+            meta.update(item=_em.get("effector"))
+            if _ok:
+                meta["state"] = STATE_EXECUTE
+                self._record(tool=tool_name, state="effector_written", **meta)
+                # The effect already happened through the effector; the native tool
+                # must NOT run (the workspace is read-only inside the sandbox).
+                return False, (f"{_why}: {resource} ({len(_content.encode())} bytes, "
+                               f"mode {_em.get('effector', {}).get('mode')}). "
+                               f"Do not call write_file again — the write is done."), {**meta, "state": "effector_written"}
+            self._record(tool=tool_name, **_em, **meta)
+            return False, f"{_why} — no file was written", {**meta, "state": _em.get("state", STATE_BROKER_FAIL)}
         if kind in WRITE_KINDS and release.receipt_id and getattr(release, "attempt_id", ""):
             _auth = ((release.raw.get("result") or {}).get("authorization") or {}) if isinstance(release.raw, dict) else {}
             self._pending_settle = {"tool": tool_name, "authorization_id": release.receipt_id,
@@ -192,6 +213,36 @@ class MaatAdapterV2:
                                     "bytes": _auth.get("bytes")}
         self._record(tool=tool_name, state=STATE_EXECUTE, **meta)
         return True, f"released by Ma'at broker ({release.status} {release.receipt_id})", {**meta, "state": STATE_EXECUTE}
+
+    def _effector_write(self, *, path: str, content: str, mode: Any, action_id: str,
+                        attempt_id: str, authorization_id: str, correlation_id: str) -> tuple[bool, str, dict[str, Any]]:
+        """Perform the authorized write through the Ma'at effector (not the agent).
+
+        The governed workspace is mounted read-only in the agent sandbox; the effector
+        is the only writer, and it settles with the broker BEFORE the file appears.
+        """
+        import base64 as _b64
+        import socket as _sock
+        sock_path = os.environ.get("MAAT_EFFECTOR_SOCKET")
+        if not sock_path or not os.path.exists(sock_path):
+            return False, "no Ma'at effector — write not performed", {"state": "blocked_no_effector"}
+        blob = content.encode("utf-8")
+        req = {"op": "write", "path": path, "content_b64": _b64.b64encode(blob).decode(),
+               "sha256": hashlib.sha256(blob).hexdigest(), "bytes": len(blob),
+               "mode": mode, "actionId": action_id, "attemptId": attempt_id,
+               "authorizationId": authorization_id, "correlationId": correlation_id}
+        try:
+            with _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM) as s:
+                s.settimeout(60)
+                s.connect(sock_path)
+                s.sendall((json.dumps(req) + "\n").encode())
+                reply = json.loads(s.makefile("rb").readline() or b"{}")
+        except OSError as exc:
+            return False, f"Ma'at effector unreachable ({exc})", {"state": "blocked_effector_unreachable"}
+        if reply.get("ok") is True:
+            return True, "written through the Ma'at effector", {"state": STATE_EXECUTE, "effector": reply}
+        return False, (f"Ma'at effector refused: {reply.get('error')} {reply.get('detail2') or reply.get('detail') or ''}").strip(), \
+            {"state": "blocked_effector_refused", "effector": reply}
 
     def _delivered_approval(self, args: dict[str, Any], *, action_id: str, attempt_id: str,
                             kind: str, resource: str) -> tuple[str, str]:
