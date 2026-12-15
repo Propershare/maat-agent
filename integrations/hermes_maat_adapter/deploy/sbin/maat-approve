@@ -9,7 +9,7 @@ from __future__ import annotations
 import argparse, base64, hashlib, json, os, sys, time
 from cryptography.hazmat.primitives import serialization
 
-STORE = "/etc/maat/approvals/hermes.jsonl"
+STORE = os.environ.get("MAAT_APPROVAL_STORE", "/etc/maat/approvals/hermes.jsonl")
 
 
 def _rows():
@@ -71,7 +71,7 @@ def main():
     g.add_argument("--action-id", required=True)
     g.add_argument("--attempt", required=True)
     g.add_argument("--resource", required=True)
-    g.add_argument("--actor", default="hermes-pilot")
+    g.add_argument("--actor", default=os.environ.get("MAAT_APPROVAL_ACTOR", "hermes-pilot"))
     g.add_argument("--operation", default="write")
     g.add_argument("--approved-by", default="imhotep")
     g.add_argument("--ttl", type=int, default=600)

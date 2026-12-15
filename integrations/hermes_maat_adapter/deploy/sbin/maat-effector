@@ -19,13 +19,13 @@ one file per request and refuses any effect the broker has not validated:
 
 import base64, hashlib, json, os, socket, struct, sys, time
 
-JOURNAL = "/var/lib/maat/agents/hermes/journal/effector-journal.jsonl"
+JOURNAL = os.environ.get("MAAT_EFFECTOR_JOURNAL", "/var/lib/maat/agents/hermes/journal/effector-journal.jsonl")
 
-WORK = "/var/lib/maat/agents/hermes/work"
-SOCK = "/var/lib/maat/agents/hermes/run/effector.sock"
-BROKER_SOCK = "/var/lib/maat/broker/hermes/run/broker.sock"
-TOKEN_FILE = "/var/lib/maat/agents/hermes/creds/brokertoken"
-PILOT_UID = 984
+WORK = os.environ.get("MAAT_EFFECTOR_WORK", "/var/lib/maat/agents/hermes/work")
+SOCK = os.environ.get("MAAT_EFFECTOR_SOCK", "/var/lib/maat/agents/hermes/run/effector.sock")
+BROKER_SOCK = os.environ.get("MAAT_BROKER_SOCKET", "/var/lib/maat/broker/hermes/run/broker.sock")
+TOKEN_FILE = os.environ.get("MAAT_BROKER_TOKEN_FILE", "/var/lib/maat/agents/hermes/creds/brokertoken")
+PILOT_UID = int(os.environ.get("MAAT_EFFECTOR_UID", "984"))
 
 
 def peer_uid(conn):

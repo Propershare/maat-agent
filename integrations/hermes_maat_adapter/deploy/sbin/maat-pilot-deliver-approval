@@ -6,9 +6,9 @@ Prints "<action_id> <attempt_id>" on success (empty otherwise).
 """
 import json, os, pwd, sys, time
 
-STORE = "/etc/maat/approvals/hermes.jsonl"
-DROP = "/var/lib/maat/agents/hermes/approvals/active-token"
-ACTOR = "hermes-pilot"
+STORE = os.environ.get("MAAT_APPROVAL_STORE", "/etc/maat/approvals/hermes.jsonl")
+DROP = os.environ.get("MAAT_APPROVAL_DROP", "/var/lib/maat/agents/hermes/approvals/active-token")
+ACTOR = os.environ.get("MAAT_APPROVAL_ACTOR", "hermes-pilot")
 
 
 def rows():
@@ -40,7 +40,7 @@ def main():
     os.makedirs(os.path.dirname(DROP), exist_ok=True)
     with open(DROP, "w", encoding="utf-8") as fh:
         fh.write(json.dumps(payload))
-    u = pwd.getpwnam("maat-hermes")
+    u = pwd.getpwnam(os.environ.get("MAAT_EFFECTOR_USER", "maat-hermes"))
     os.chown(DROP, u.pw_uid, u.pw_gid)
     os.chmod(DROP, 0o400)
     print(g["action_id"], g["attempt_id"])

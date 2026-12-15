@@ -5,7 +5,7 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SBIN="${MAAT_SBIN:-/usr/local/sbin}"
-for f in maat-pilot-hermes maat-effector maat-approve maat-pilot-deliver-approval; do
+for f in maat-pilot-hermes maat-pilot-imhotep maat-effector maat-approve maat-pilot-deliver-approval; do
   install -m 755 -o root -g root "$HERE/sbin/$f" "$SBIN/$f"
   echo "installed $SBIN/$f"
 done
