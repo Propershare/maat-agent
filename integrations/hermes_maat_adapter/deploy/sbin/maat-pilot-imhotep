@@ -34,6 +34,8 @@ if [ "$have" != "$want" ]; then
   echo "maat-pilot-imhotep: governance config digest mismatch - refusing to start" >&2; exit 5
 fi
 GUARD_TOK=$(cat "$PILOT/creds/guard.token")
+# existing credential custody: the Imhotep bot token stays root-owned, passed via env only
+TG_TOK=""; if [ -r /etc/maat/secrets/telegram-bot.env ]; then TG_TOK=$(sed -n "s/^TELEGRAM_BOT_TOKEN=//p" /etc/maat/secrets/telegram-bot.env | tr -d '\r"'); fi
 
 # The effector is the ONLY writer of the governed workspace; it runs outside the
 # sandbox as uid 984 and settles with the broker before a file may appear.
@@ -96,6 +98,9 @@ exec bwrap \
   --setenv MAAT_EFFECTOR_SOCKET /var/lib/maat/agents/imhotep/run/effector.sock \
   --setenv MAAT_APPROVAL_TOKEN_FILE /var/lib/maat/agents/imhotep/approvals/active-token \
   --setenv MAAT_APPROVAL_PUBKEY /etc/maat/pilot/approval-signing.pub \
+  --setenv TELEGRAM_BOT_TOKEN "$TG_TOK" \
+  --setenv TELEGRAM_ALLOWED_USERS 7585353282 \
+  --setenv TELEGRAM_HOME_CHANNEL 7585353282 \
   --setenv MAAT_RESUME_ACTION_ID "$RESUME_AID" \
   --setenv MAAT_RESUME_ATTEMPT "$RESUME_ATT" \
   --unsetenv PYTHONHOME \
