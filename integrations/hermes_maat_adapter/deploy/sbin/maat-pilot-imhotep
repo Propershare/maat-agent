@@ -37,19 +37,13 @@ GUARD_TOK=$(cat "$PILOT/creds/guard.token")
 # existing credential custody: the Imhotep bot token stays root-owned, passed via env only
 TG_TOK=""; if [ -r /etc/maat/secrets/telegram-bot.env ]; then TG_TOK=$(sed -n "s/^TELEGRAM_BOT_TOKEN=//p" /etc/maat/secrets/telegram-bot.env | tr -d '\r"'); fi
 
-# The effector is the ONLY writer of the governed workspace; it runs outside the
-# sandbox as uid 984 and settles with the broker before a file may appear.
-EFPID=""
-if [ -x /usr/local/sbin/maat-effector ]; then
-  rm -f "$PILOT/run/effector.sock"
-  MAAT_EFFECTOR_WORK=$PILOT/work MAAT_EFFECTOR_SOCK=$PILOT/run/effector.sock \
-      MAAT_BROKER_SOCKET=$SOCKDIR/broker.sock MAAT_BROKER_TOKEN_FILE=$PILOT/creds/brokertoken \
-      MAAT_EFFECTOR_JOURNAL=$PILOT/journal/effector-journal.jsonl MAAT_EFFECTOR_UID=983 \
-      /usr/bin/setpriv --reuid 983 --regid 983 --init-groups /usr/local/sbin/maat-effector \
-      >>"$PILOT/journal/effector.log" 2>&1 &
-  EFPID=$!
-  i=0; while [ $i -lt 50 ] && [ ! -S "$PILOT/run/effector.sock" ]; do i=$((i+1)); sleep 0.1; done
-  trap '[ -n "$EFPID" ] && kill $EFPID 2>/dev/null' EXIT
+# The effector is the ONLY writer of the governed workspace, and is a supervised
+# systemd unit (maat-effector@imhotep.service) — one per agent, independent lifecycle.
+# Never spawn or unlink its socket here: a second binder keeps the old listener
+# on an unlinked inode and orphans a process on every pilot start.
+if [ ! -S "$PILOT/run/effector.sock" ]; then
+  echo "maat-pilot-imhotep: effector socket $PILOT/run/effector.sock missing (start maat-effector@imhotep.service)" >&2
+  exit 6
 fi
 
 # Operator approval delivery: at most one grant, bound to one exact action+attempt.

@@ -1,0 +1,29 @@
+[Unit]
+Description=Ma'at effector for agent %i (single supervised writer)
+After=local-fs.target maat-broker@%i.service
+Requires=maat-broker@%i.service
+Before=maat-imhotep-gateway.service
+
+[Service]
+Type=simple
+User=maat-%i
+Group=maat-%i
+UMask=0077
+EnvironmentFile=/etc/maat/effector/%i.env
+# bind() must see no stale socket: a leftover listener from an abandoned pilot
+# would keep the path pointing at an old inode until this one unlinks it.
+ExecStartPre=+/bin/rm -f /var/lib/maat/agents/%i/run/effector.sock
+ExecStart=/usr/local/sbin/maat-effector
+Restart=always
+RestartSec=1
+StartLimitIntervalSec=0
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/maat/agents/%i
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

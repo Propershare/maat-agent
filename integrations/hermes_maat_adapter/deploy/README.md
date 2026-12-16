@@ -11,6 +11,12 @@ equal the repository bytes.
 | `sbin/maat-approve` | `/usr/local/sbin/maat-approve` | root:root 0755 |
 | `sbin/maat-pilot-deliver-approval` | `/usr/local/sbin/maat-pilot-deliver-approval` | root:root 0755 |
 | `profile/config.yaml` | `/var/lib/maat/agents/hermes/hermes/config.yaml` | maat-hermes 0600 |
+| `systemd/maat-effector@.service` | `/etc/systemd/system/maat-effector@.service` | root:root 0644 |
+| `systemd/maat-effector@<agent>.env` | `/etc/maat/effector/<agent>.env` | root:root 0600 |
+| `systemd/maat-imhotep-gateway.service` | `/etc/systemd/system/maat-imhotep-gateway.service` | root:root 0644 |
+
+One supervised effector per agent runs as `maat-effector@<agent>.service`; the pilot
+launchers only assert the socket exists and never spawn or unlink it.
 
 ## Recovery (rebuild the pilot from source)
 

@@ -1,8 +1,8 @@
 [Unit]
 Description=Imhotep STASH governed Hermes gateway (@Imhotep_lab_bot) via Ma'at launcher
-After=network-online.target maat-broker@imhotep.service
+After=network-online.target maat-broker@imhotep.service maat-effector@imhotep.service
 Requires=maat-broker@imhotep.service
-Wants=network-online.target
+Wants=network-online.target maat-effector@imhotep.service
 
 [Service]
 Type=simple
@@ -10,7 +10,7 @@ User=root
 ExecStart=/usr/local/sbin/maat-pilot-imhotep gateway run --quiet
 Restart=on-failure
 RestartSec=5
-TimeoutStopSec=20
+TimeoutStopSec=90
 
 [Install]
 WantedBy=multi-user.target

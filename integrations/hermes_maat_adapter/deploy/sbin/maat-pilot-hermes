@@ -35,16 +35,13 @@ if [ "$have" != "$want" ]; then
 fi
 GUARD_TOK=$(cat "$PILOT/creds/guard.token")
 
-# The effector is the ONLY writer of the governed workspace; it runs outside the
-# sandbox as uid 984 and settles with the broker before a file may appear.
-EFPID=""
-if [ -x /usr/local/sbin/maat-effector ]; then
-  rm -f "$PILOT/run/effector.sock"
-  /usr/bin/setpriv --reuid 984 --regid 984 --init-groups /usr/local/sbin/maat-effector \
-      >>"$PILOT/journal/effector.log" 2>&1 &
-  EFPID=$!
-  i=0; while [ $i -lt 50 ] && [ ! -S "$PILOT/run/effector.sock" ]; do i=$((i+1)); sleep 0.1; done
-  trap '[ -n "$EFPID" ] && kill $EFPID 2>/dev/null' EXIT
+# The effector is the ONLY writer of the governed workspace, and is a supervised
+# systemd unit (maat-effector@hermes.service) — one per agent, independent lifecycle.
+# Never spawn or unlink its socket here: a second binder keeps the old listener
+# on an unlinked inode and orphans a process on every pilot start.
+if [ ! -S "$PILOT/run/effector.sock" ]; then
+  echo "maat-pilot-hermes: effector socket $PILOT/run/effector.sock missing (start maat-effector@hermes.service)" >&2
+  exit 6
 fi
 
 # Operator approval delivery: at most one grant, bound to one exact action+attempt.
