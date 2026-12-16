@@ -34,6 +34,13 @@ if [ "$have" != "$want" ]; then
   echo "maat-pilot-hermes: governance config digest mismatch - refusing to start" >&2; exit 5
 fi
 GUARD_TOK=$(cat "$PILOT/creds/guard.token")
+# existing credential custody: the HOME bot token stays root-owned, passed via env only
+TG_TOK=""; TG_USERS=""; TG_HOME=""
+if [ -r /etc/maat/secrets/telegram-home.env ]; then
+  TG_TOK=$(sed -n 's/^TELEGRAM_BOT_TOKEN=//p' /etc/maat/secrets/telegram-home.env | tr -d '\r"')
+  TG_USERS=$(sed -n 's/^TELEGRAM_ALLOWED_USERS=//p' /etc/maat/secrets/telegram-home.env | tr -d '\r"')
+  TG_HOME=$(sed -n 's/^TELEGRAM_HOME_CHANNEL=//p' /etc/maat/secrets/telegram-home.env | tr -d '\r"')
+fi
 
 # The effector is the ONLY writer of the governed workspace, and is a supervised
 # systemd unit (maat-effector@hermes.service) — one per agent, independent lifecycle.
@@ -57,6 +64,9 @@ exec bwrap \
   --die-with-parent --unshare-pid --unshare-ipc --unshare-uts \
   --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 \
   --ro-bind /bin /bin --ro-bind /sbin /sbin --ro-bind /etc /etc \
+  --perms 0755 --dir /run \
+  --perms 0755 --dir /run/systemd \
+  --perms 0755 --dir /run/systemd/resolve \
   --ro-bind /run/systemd/resolve /run/systemd/resolve \
   --dir /home --dir /home/suspect --dir /home/suspect/.hermes --dir /opt \
   --dir /var --dir /var/lib --dir /var/lib/maat --dir /var/lib/maat/agents \
@@ -89,6 +99,9 @@ exec bwrap \
   --setenv MAAT_EFFECTOR_SOCKET /var/lib/maat/agents/hermes/run/effector.sock \
   --setenv MAAT_APPROVAL_TOKEN_FILE /var/lib/maat/agents/hermes/approvals/active-token \
   --setenv MAAT_APPROVAL_PUBKEY /etc/maat/pilot/approval-signing.pub \
+  --setenv TELEGRAM_BOT_TOKEN "$TG_TOK" \
+  --setenv TELEGRAM_ALLOWED_USERS "$TG_USERS" \
+  --setenv TELEGRAM_HOME_CHANNEL "$TG_HOME" \
   --setenv MAAT_RESUME_ACTION_ID "$RESUME_AID" \
   --setenv MAAT_RESUME_ATTEMPT "$RESUME_ATT" \
   --unsetenv PYTHONHOME \

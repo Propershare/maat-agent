@@ -1,0 +1,16 @@
+[Unit]
+Description=DATA Tehuti governed Hermes gateway (WhatsApp/Discord) via Ma'at launcher
+After=network-online.target maat-broker@data.service maat-effector@data.service
+Requires=maat-broker@data.service
+Wants=network-online.target maat-effector@data.service
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/local/sbin/maat-pilot-data gateway run --quiet
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,16 @@
+[Unit]
+Description=Hermes Agent Gateway - Tehuti Lab (@unk_signal_bot) via Ma'at governed launcher
+After=network-online.target maat-broker@hermes.service maat-effector@hermes.service
+Requires=maat-broker@hermes.service
+Wants=network-online.target maat-effector@hermes.service
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/local/sbin/maat-pilot-hermes gateway run --quiet
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target

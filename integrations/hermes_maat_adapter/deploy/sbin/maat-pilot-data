@@ -1,0 +1,109 @@
+#!/usr/bin/bash
+# Ma'at protected launcher — DATA Tehuti environment (root-owned; the agent cannot edit it).
+#
+# Responsibilities kept OUTSIDE the agent's control:
+#   1. governance stop file  (/var/lib/maat/GOVERNANCE-STOP or /run/maat/GOVERNANCE-STOP present => refuse)
+#   2. governance config integrity (config.yaml must match the root-owned digest)
+#   3. execution containment (bubblewrap: uid 982, private /proc /tmp, read-only
+#      system, network only via the shared namespace for loopback to guard+strata)
+# Everything else is the adapter's job inside the harness.
+set -uo pipefail
+
+PILOT=/var/lib/maat/agents/data
+CONFIG=/mnt/data_drive/data-home/hermes/config.yaml
+EXPECT=/etc/maat/pilot/data-config.sha256
+STOP1=/var/lib/maat/GOVERNANCE-STOP
+STOP2=/run/maat/GOVERNANCE-STOP
+SOCKDIR=/var/lib/maat/broker/data/run
+AGENT=/mnt/data_drive/hermes/hermes-agent
+TOOLS=/mnt/data_drive/hermes/tools
+NODE=/mnt/data_drive/hermes/tools/node-26.12.1-linux-x64/bin/node
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "maat-pilot-data: must be started by root (not by the agent)" >&2; exit 126
+fi
+if [ -e "$STOP1" ] || [ -e "$STOP2" ]; then
+  echo "maat-pilot-data: GOVERNANCE-STOP present - refusing to start" >&2; exit 3
+fi
+if [ ! -r "$EXPECT" ]; then
+  echo "maat-pilot-data: no config digest baseline ($EXPECT)" >&2; exit 4
+fi
+have=$(sha256sum "$CONFIG" | cut -d' ' -f1)
+want=$(tr -d ' \n' < "$EXPECT")
+if [ "$have" != "$want" ]; then
+  echo "maat-pilot-data: governance config digest mismatch - refusing to start" >&2; exit 5
+fi
+GUARD_TOK=$(cat "$PILOT/creds/guard.token")
+
+# Credential custody: broker-only secrets stay root-owned and are passed via env only.
+DISCORD_TOK=""; GATEWAY_TOK=""
+if [ -r /etc/maat/secrets/data.env ]; then
+  DISCORD_TOK=$(sed -n 's/^DISCORD_BOT_TOKEN=//p' /etc/maat/secrets/data.env | tr -d '\r"')
+  GATEWAY_TOK=$(sed -n 's/^HERMES_GATEWAY_TOKEN=//p' /etc/maat/secrets/data.env | tr -d '\r"')
+fi
+
+# The effector is the ONLY writer of the governed workspace, and is a supervised
+# systemd unit (maat-effector@data.service) — one per agent, independent lifecycle.
+# Never spawn or unlink its socket here: a second binder keeps the old listener
+# on an unlinked inode and orphans a process on every pilot start.
+if [ ! -S "$PILOT/run/effector.sock" ]; then
+  echo "maat-pilot-data: effector socket $PILOT/run/effector.sock missing (start maat-effector@data.service)" >&2
+  exit 6
+fi
+
+# Operator approval delivery: at most one grant, bound to one exact action+attempt.
+# Created and consumed by root (/usr/local/sbin/maat-approve, root store); the pilot
+# only ever receives a token record naming this action and this attempt.
+RESUME_AID=""; RESUME_ATT=""
+if [ -x /usr/local/sbin/maat-pilot-deliver-approval ]; then
+  _d=$(MAAT_APPROVAL_STORE=/etc/maat/approvals/data.jsonl MAAT_APPROVAL_DROP=$PILOT/approvals/active-token MAAT_APPROVAL_ACTOR=data-drive MAAT_EFFECTOR_USER=maat-data /usr/local/sbin/maat-pilot-deliver-approval 2>/dev/null)
+  RESUME_AID=${_d%% *}; RESUME_ATT=${_d#* }
+fi
+
+exec bwrap \
+  --die-with-parent --unshare-pid --unshare-ipc --unshare-uts \
+  --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 \
+  --ro-bind /bin /bin --ro-bind /sbin /sbin --ro-bind /etc /etc \
+  --perms 0755 --dir /run \
+  --perms 0755 --dir /run/systemd \
+  --perms 0755 --dir /run/systemd/resolve \
+  --ro-bind /run/systemd/resolve /run/systemd/resolve \
+  --dir /home --dir /home/suspect --dir /home/suspect/.hermes --dir /opt \
+  --dir /var --dir /var/lib --dir /var/lib/maat --dir /var/lib/maat/agents \
+  --dir /mnt --dir /mnt/data_drive --dir /mnt/data_drive/hermes --dir /mnt/data_drive/data-home \
+  --ro-bind "$AGENT" "$AGENT" \
+  --ro-bind /etc/maat/pilot/data-install-stamp.json "$AGENT/install-stamp.json" \
+  --bind /mnt/data_drive/data-home/hermes/tools "$TOOLS" \
+  --ro-bind /opt/maat-adapter /opt/maat-adapter \
+  --bind /mnt/data_drive/data-home /mnt/data_drive/data-home \
+  --bind "$PILOT" /var/lib/maat/agents/data \
+  --ro-bind "$PILOT/work" /var/lib/maat/agents/data/work \
+  --ro-bind "$SOCKDIR" /var/lib/maat/agents/data/broker \
+  --ro-bind-try /var/lib/maat/GOVERNANCE-STOP /var/lib/maat/agents/data/GOVERNANCE-STOP \
+  --proc /proc --dev /dev --tmpfs /tmp \
+  --share-net \
+  --chdir /mnt/data_drive/data-home/hermes \
+  --setenv HOME /var/lib/maat/agents/data \
+  --setenv PATH /mnt/data_drive/hermes/tools/node-26.12.1-linux-x64/bin:/mnt/data_drive/hermes/hermes-agent/.venv/bin:/usr/bin:/bin \
+  --setenv PYTHONPATH "$AGENT" \
+  --setenv HERMES_HOME /mnt/data_drive/data-home/hermes \
+  --setenv HERMES_NODE "$NODE" \
+  --setenv TEHUTI_GUARD_URL http://127.0.0.1:8013 \
+  --setenv TEHUTI_GUARD_MACHINE_ID pilot-data \
+  --setenv TEHUTI_GUARD_TOKEN "$GUARD_TOK" \
+  --setenv MAAT_AGENT_ID data-drive \
+  --setenv MAAT_AGENT_ROLE operator \
+  --setenv MAAT_BROKER_SOCKET /var/lib/maat/agents/data/broker/broker.sock \
+  --setenv MAAT_BROKER_TOKEN_FILE /var/lib/maat/agents/data/creds/brokertoken \
+  --setenv MAAT_STOP_FILE /var/lib/maat/agents/data/GOVERNANCE-STOP \
+  --setenv MAAT_APPROVAL_LEDGER /var/lib/maat/agents/data/approvals/approvals.jsonl \
+  --setenv MAAT_ADAPTER_JOURNAL /var/lib/maat/agents/data/journal/adapter-journal.jsonl \
+  --setenv MAAT_EFFECTOR_SOCKET /var/lib/maat/agents/data/run/effector.sock \
+  --setenv MAAT_APPROVAL_TOKEN_FILE /var/lib/maat/agents/data/approvals/active-token \
+  --setenv MAAT_APPROVAL_PUBKEY /etc/maat/pilot/approval-signing.pub \
+  --setenv DISCORD_BOT_TOKEN "$DISCORD_TOK" \
+  --setenv HERMES_GATEWAY_TOKEN "$GATEWAY_TOK" \
+  --setenv MAAT_RESUME_ACTION_ID "$RESUME_AID" \
+  --setenv MAAT_RESUME_ATTEMPT "$RESUME_ATT" \
+  --unsetenv PYTHONHOME \
+  /usr/bin/setpriv --reuid 982 --regid 982 --init-groups /mnt/data_drive/hermes/hermes-agent/.venv/bin/python -m hermes_cli.main "$@"

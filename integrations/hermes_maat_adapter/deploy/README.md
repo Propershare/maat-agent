@@ -7,12 +7,16 @@ equal the repository bytes.
 | source | installed | owner/mode |
 |---|---|---|
 | `sbin/maat-pilot-hermes` | `/usr/local/sbin/maat-pilot-hermes` | root:root 0755 |
+| `sbin/maat-pilot-data` | `/usr/local/sbin/maat-pilot-data` | root:root 0755 |
+| `sbin/maat-pilot-imhotep` | `/usr/local/sbin/maat-pilot-imhotep` | root:root 0755 |
 | `sbin/maat-effector` | `/usr/local/sbin/maat-effector` | root:root 0755 |
 | `sbin/maat-approve` | `/usr/local/sbin/maat-approve` | root:root 0755 |
 | `sbin/maat-pilot-deliver-approval` | `/usr/local/sbin/maat-pilot-deliver-approval` | root:root 0755 |
 | `profile/config.yaml` | `/var/lib/maat/agents/hermes/hermes/config.yaml` | maat-hermes 0600 |
 | `systemd/maat-effector@.service` | `/etc/systemd/system/maat-effector@.service` | root:root 0644 |
 | `systemd/maat-effector@<agent>.env` | `/etc/maat/effector/<agent>.env` | root:root 0600 |
+| `systemd/maat-hermes-gateway.service` | `/etc/systemd/system/maat-hermes-gateway.service` | root:root 0644 |
+| `systemd/maat-data-gateway.service` | `/etc/systemd/system/maat-data-gateway.service` | root:root 0644 |
 | `systemd/maat-imhotep-gateway.service` | `/etc/systemd/system/maat-imhotep-gateway.service` | root:root 0644 |
 
 One supervised effector per agent runs as `maat-effector@<agent>.service`; the pilot
