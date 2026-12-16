@@ -17,3 +17,13 @@ agent:
   max_turns: 4
 terminal:
   timeout: 30
+# Fail-closed shell gate (Hermes boots without a TTY, so consent is explicit here).
+# The maat-governance Python plugin performs the actual guard/broker decision; this
+# shell hook fails closed on any error, timeout, or missing/unreadable adapter manifest.
+hooks_auto_accept: true
+hooks:
+  pre_tool_call:
+    - matcher: ".*"
+      command: "/usr/bin/test -r /opt/maat-adapter/plugin.yaml"
+      timeout: 10
+      fail_closed: true
