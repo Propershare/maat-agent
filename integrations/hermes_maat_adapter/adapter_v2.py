@@ -62,6 +62,7 @@ def classify(tool_name: str) -> tuple[str, str, str]:
 
 WRITE_KINDS = frozenset({"write", "file_write", "write_file"})
 
+_OBSERVE_ROOTS = ("/var/lib/maat/agents/imhotep", "/mnt/stash/imhotep-home/hermes")
 _OBSERVE_CMDS = frozenset({"hostname", "whoami", "pwd", "date", "uname", "id", "ls", "echo", "uptime", "df"})
 _SHELL_META = ("|", ">", "<", "&", "`", "\n", "\r", "eval", "exec", "sudo", "rm ", "mv ", "cp ", "chmod", "chown", "sed -i", "tee ")
 
@@ -81,13 +82,26 @@ def observe_only(command: str) -> bool:
         if not seg:
             continue
         for sub in _re.findall(r"\$\(([^)]*)\)", seg):
-            word = (sub.strip().split() or [""])[0]
-            if word not in _OBSERVE_CMDS:
+            stoks = sub.strip().split()
+            if not stoks or stoks[0] not in _OBSERVE_CMDS:
                 return False
+            for arg in stoks[1:]:
+                if any(ch in arg for ch in "*?[~`") or ".." in arg:
+                    return False
+                if arg.startswith("/") and not arg.startswith(_OBSERVE_ROOTS):
+                    return False
         body = _re.sub(r"\$\([^)]*\)", "", seg).strip()
-        word = (body.split() or [""])[0]
+        toks = body.split()
+        word = (toks[0] if toks else "")
         if word not in _OBSERVE_CMDS:
             return False
+        for arg in toks[1:]:
+            if any(ch in arg for ch in "*?[~`"):
+                return False          # no glob / tilde / command substitution expansion
+            if ".." in arg:
+                return False
+            if arg.startswith("/") and not arg.startswith(_OBSERVE_ROOTS):
+                return False          # no absolute path outside the authorised workspace
     return True
 
 
@@ -347,12 +361,25 @@ class MaatAdapterV2:
             pub = _ser.load_pem_public_key(Path(pub_path).read_bytes())
             body = {"token": tok, "action_id": payload.get("action_id"),
                     "attempt_id": payload.get("attempt_id"), "actor": payload.get("actor"),
-                    "operation": payload.get("operation"), "resource": payload.get("resource")}
+                    "operation": payload.get("operation"), "resource": payload.get("resource"),
+                      "expires_at": payload.get("expires_at"),
+                      "content_sha256": payload.get("content_sha256")}
             signed = json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
             pub.verify(_b64.b64decode(str(payload.get("signature") or "").encode()), signed)
         except Exception as exc:
             return "", f"approval record not signed by the operator ({type(exc).__name__})"
-        return str(tok), "operator approval matches action, attempt and resource (signature verified)"
+        want_hash = str(payload.get("content_sha256") or "")
+        if not want_hash:
+            return "", "approval record is not bound to a content hash"
+        _content = args.get("content", args.get("new_string", args.get("text", "")))
+        if _content and hashlib.sha256(str(_content).encode("utf-8")).hexdigest() != want_hash:
+            return "", "approval bound to a different content hash"
+        _exp = payload.get("expires_at")
+        if not isinstance(_exp, (int, float)):
+            return "", "approval record carries no expiry"
+        if time.time() > float(_exp):
+            return "", "approval expired"
+        return str(tok), "operator approval matches action, attempt, resource, content hash, expiry (signature verified)"
 
     # hooks
     def pre_tool_call(self, tool_name: str = "", args: Any = None, **_: Any) -> dict[str, str] | None:

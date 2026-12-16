@@ -38,12 +38,14 @@ def grant(a):
         sys.exit("maat-approve: --attempt is required (bind the exact execution attempt)")
     token = hashlib.sha256(f"{a.action_id}:{a.attempt}:{a.resource}:{time.time_ns()}".encode()).hexdigest()[:32]
     resource = os.path.realpath(a.resource) if os.path.exists(a.resource) else a.resource
+    expires_at = time.time() + a.ttl
     body = {"token": token, "action_id": a.action_id, "attempt_id": a.attempt,
-            "actor": a.actor, "operation": a.operation, "resource": resource}
+            "actor": a.actor, "operation": a.operation, "resource": resource,
+            "expires_at": expires_at, "content_sha256": a.content_sha256}
     signed = json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
     key = serialization.load_pem_private_key(open("/etc/maat/approvals/hermes-signing.key", "rb").read(), password=None)
     row = {"record": "grant", **body, "signature": base64.b64encode(key.sign(signed)).decode(),
-           "approved_by": a.approved_by, "expires_at": time.time() + a.ttl, "ts": time.time()}
+           "approved_by": a.approved_by, "ts": time.time()}
     _append(row)
     print(f"granted {token}  action={a.action_id}  attempt={a.attempt}  resource={row['resource']}  ttl={a.ttl}s")
 
@@ -75,6 +77,7 @@ def main():
     g.add_argument("--operation", default="write")
     g.add_argument("--approved-by", default="imhotep")
     g.add_argument("--ttl", type=int, default=600)
+    g.add_argument("--content-sha256", dest="content_sha256", default="")
     g.set_defaults(fn=grant)
     sub.add_parser("list").set_defaults(fn=list_grants)
     r = sub.add_parser("revoke")

@@ -4,7 +4,7 @@ into the pilot's approval drop, and mark it consumed in the root-owned store.
 
 Prints "<action_id> <attempt_id>" on success (empty otherwise).
 """
-import json, os, pwd, sys, time
+import fcntl, json, os, pwd, sys, time
 
 STORE = os.environ.get("MAAT_APPROVAL_STORE", "/etc/maat/approvals/hermes.jsonl")
 DROP = os.environ.get("MAAT_APPROVAL_DROP", "/var/lib/maat/agents/hermes/approvals/active-token")
@@ -18,6 +18,16 @@ def rows():
 
 
 def main():
+    lk = open(STORE + ".lock", "a")
+    fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
+    try:
+        _deliver()
+    finally:
+        fcntl.flock(lk.fileno(), fcntl.LOCK_UN)
+        lk.close()
+
+
+def _deliver():
     rs = rows()
     consumed = {r["token"] for r in rs if r.get("record") == "consume"}
     revoked = {r["token"] for r in rs if r.get("record") == "revoke"}
@@ -36,7 +46,8 @@ def main():
                              "attempt_id": g["attempt_id"], "consumed_at": time.time()}) + "\n")
     payload = {"token": g["token"], "action_id": g["action_id"], "attempt_id": g["attempt_id"],
                "resource": g["resource"], "actor": g["actor"], "operation": g["operation"],
-               "signature": g.get("signature", "")}
+               "expires_at": g.get("expires_at"), "content_sha256": g.get("content_sha256", ""),
+                 "signature": g.get("signature", "")}
     os.makedirs(os.path.dirname(DROP), exist_ok=True)
     with open(DROP, "w", encoding="utf-8") as fh:
         fh.write(json.dumps(payload))
