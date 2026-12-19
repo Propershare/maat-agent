@@ -91,7 +91,7 @@ TRANSPORT (governed memory):
   the socket bridge cross-checks it against the connecting uid via SO_PEERCRED
   and refuses a mismatch. The bearer token still decides the real identity.
 """
-import base64, binascii, errno, fcntl, hashlib, hmac, json, os, pwd, grp, re, socket, socketserver, stat, struct, sys, tempfile, time, urllib.error, urllib.parse, urllib.request, uuid
+import base64, binascii, datetime, errno, fcntl, hashlib, hmac, json, os, pwd, grp, re, socket, socketserver, stat, struct, sys, tempfile, time, urllib.error, urllib.parse, urllib.request, uuid
 
 ENV = os.environ["MAAT_ENV"]
 SOCK = os.path.join(ENV, "run", "broker.sock")
@@ -127,6 +127,29 @@ OBSERVE_KEYS = {"op", "path", "pattern", "range", "maxBytes", "actionId", "corre
 OBSERVE_DEFAULT_MAX_OUTPUT = 16 * 1024
 OBSERVE_DEFAULT_MAX_FILE = 8 * 1024 * 1024
 OBSERVE_MAX_MATCHES = 500
+
+# --- governed diagnostic execution (Option D) ---------------------------------
+# A STRUCTURED, read-only diagnostic capability. The caller never supplies a
+# shell string, argv, executable name, environment, cwd, user, or network
+# target: it names one op from a closed vocabulary and, for path ops only, an
+# authorized absolute path. Every op is implemented IN-PROCESS with Python
+# stdlib. There is no subprocess, no shell, no executable substitution, and no
+# way to express a write/redirect. Authority is a ROOT-OWNED standing config
+# scoped per caller; every attempt is receipted in an fsync'd ledger.
+DIAGNOSE_FILE = os.environ.get("MAAT_DIAGNOSE_FILE", "/etc/maat/diagnose.json")
+DIAGNOSE_LEDGER = os.path.join(ENV, "state", "diagnose-ledger.jsonl")
+DIAGNOSE_SCHEMA = "maat-diagnose/1"
+DIAGNOSE_OPS = (
+    "hostname", "whoami", "pwd", "date", "uname", "id", "uptime",
+    "df", "ls", "stat",
+)
+# Path-bearing ops: the path is mandatory and must resolve under the caller's
+# registered roots. `pwd` needs a root for its value but accepts no path.
+DIAGNOSE_PATH_OPS = ("df", "ls", "stat")
+DIAGNOSE_ROOT_OPS = ("pwd",)
+DIAGNOSE_KEYS = {"op", "path", "maxBytes", "actionId", "correlationId"}
+DIAGNOSE_DEFAULT_MAX_OUTPUT = 64 * 1024
+DIAGNOSE_MAX_OUTPUT = 256 * 1024
 
 # --- governed memory (Option C) -----------------------------------------------
 # Memory is the Ma'at Memory mediator (write mint + identity-scoped bridge).
@@ -1182,6 +1205,505 @@ def authorize_observe_path(cfg, caller_id, raw):
     if os.path.realpath(norm) != norm:
         raise Denied("path_not_authorized", "path resolves elsewhere (symlink substitution)")
     return norm
+
+
+# ───────────────────────── diagnose.exec (governed diagnostics) ───────────────
+def _diagnose_expiry(value):
+    """Parse an optional root-owned standing-authority expiry (UTC ISO-8601)."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise Denied("diagnose_config_invalid", "expiresAt must be an ISO-8601 string")
+    try:
+        parsed = datetime.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        raise Denied("diagnose_config_invalid", "expiresAt is not valid ISO-8601")
+    if parsed.tzinfo is None:
+        raise Denied("diagnose_config_invalid", "expiresAt must include a timezone")
+    return parsed.timestamp()
+
+
+def load_diagnose_config():
+    """Root-owned standing authority for structured, read-only diagnostics.
+
+    Every caller gets an explicit op set and, where needed, explicit roots. A
+    missing/expired entry, an unknown op, or a writable config is refused. No
+    payload value can add authority: the actor always comes from the token and
+    the op/path rules always come from this file.
+    """
+    path = DIAGNOSE_FILE
+    _operator_owned(path)
+    with open(path, "rb") as f:
+        raw = f.read()
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        raise Denied("diagnose_config_invalid", "config is not valid JSON")
+    if not isinstance(doc, dict) or doc.get("schema") != DIAGNOSE_SCHEMA:
+        raise Denied("diagnose_config_invalid", f"schema must be {DIAGNOSE_SCHEMA}")
+    callers = doc.get("callers")
+    if not isinstance(callers, dict) or not callers:
+        raise Denied("diagnose_config_invalid", "no callers")
+
+    normalized = {}
+    for caller, ent in callers.items():
+        if not isinstance(caller, str) or not caller.strip() or caller != caller.strip():
+            raise Denied("diagnose_config_invalid", "caller names must be non-empty strings")
+        if not isinstance(ent, dict):
+            raise Denied("diagnose_config_invalid", f"caller {caller} is not an object")
+        unknown = set(ent) - {"actor", "ops", "roots", "expiresAt", "maxOutputBytes"}
+        if unknown:
+            raise Denied("diagnose_config_invalid", f"caller {caller} has unknown keys: {sorted(unknown)}")
+        actor = (ent.get("actor") or "").strip()
+        if not actor:
+            raise Denied("diagnose_config_invalid", f"caller {caller} needs an actor")
+        ops = ent.get("ops")
+        if not isinstance(ops, list) or not ops or not all(isinstance(op, str) for op in ops):
+            raise Denied("diagnose_config_invalid", f"caller {caller} needs a non-empty ops list")
+        if len(set(ops)) != len(ops) or not set(ops) <= set(DIAGNOSE_OPS):
+            raise Denied("diagnose_config_invalid", f"caller {caller} has an unknown or duplicate op")
+        roots = ent.get("roots") or []
+        if not isinstance(roots, list) or not all(isinstance(root, str) for root in roots):
+            raise Denied("diagnose_config_invalid", f"caller {caller} roots must be strings")
+        if roots and (any(not os.path.isabs(root) for root in roots)
+                      or any(os.path.normpath(root) != root.rstrip("/") for root in roots)):
+            raise Denied("diagnose_config_invalid", f"caller {caller} roots must be normalized absolute paths")
+        if (any(op in DIAGNOSE_PATH_OPS for op in ops) or any(op in DIAGNOSE_ROOT_OPS for op in ops)) and not roots:
+            raise Denied("diagnose_config_invalid", f"caller {caller} needs roots for path/pwd ops")
+        max_output = ent.get("maxOutputBytes", doc.get("maxOutputBytes", DIAGNOSE_DEFAULT_MAX_OUTPUT))
+        if not isinstance(max_output, int) or isinstance(max_output, bool) or not 1 <= max_output <= DIAGNOSE_MAX_OUTPUT:
+            raise Denied("diagnose_config_invalid", f"caller {caller} maxOutputBytes out of range")
+        expires = _diagnose_expiry(ent.get("expiresAt"))
+        if expires is not None and time.time() > expires:
+            raise Denied("diagnose_authority_expired", f"caller {caller} standing authority has expired")
+        normalized[caller] = {
+            "actor": actor,
+            "ops": tuple(ops),
+            "roots": [root.rstrip("/") for root in roots],
+            "maxOutputBytes": max_output,
+            "expiresAt": expires,
+        }
+
+    protected = doc.get("protectedPrefixes") or []
+    if (not isinstance(protected, list)
+            or not all(isinstance(prefix, str) and os.path.isabs(prefix) for prefix in protected)):
+        raise Denied("diagnose_config_invalid", "protectedPrefixes must be absolute paths")
+    max_output = doc.get("maxOutputBytes", DIAGNOSE_DEFAULT_MAX_OUTPUT)
+    if not isinstance(max_output, int) or isinstance(max_output, bool) or not 1 <= max_output <= DIAGNOSE_MAX_OUTPUT:
+        raise Denied("diagnose_config_invalid", "maxOutputBytes out of range")
+    return {
+        "path": path,
+        "sha256": sha256_bytes(raw),
+        "callers": normalized,
+        "protected": [prefix.rstrip("/") for prefix in protected],
+        "maxOutputBytes": max_output,
+    }
+
+
+def _diagnose_payload(payload):
+    """Closed schema for one diagnostic request.
+
+    This deliberately has NO command, argv, executable, env, cwd, uid, or
+    redirect field. Those names are rejected as unknown keys before any handler
+    runs, so executable substitution cannot be expressed at all.
+    """
+    if isinstance(payload, str):
+        try:
+            req = json.loads(payload)
+        except ValueError:
+            raise Denied("schema_invalid", "payload is not valid JSON")
+    else:
+        req = payload
+    if not isinstance(req, dict):
+        raise Denied("schema_invalid", "payload must be a JSON object")
+    unknown = set(req) - DIAGNOSE_KEYS
+    if unknown:
+        raise Denied("schema_invalid", f"unexpected keys: {sorted(unknown)}")
+    op = req.get("op")
+    if not isinstance(op, str) or op not in DIAGNOSE_OPS:
+        raise Denied("schema_invalid", f"op must be one of {list(DIAGNOSE_OPS)}")
+    for field in ("actionId", "correlationId"):
+        value = req.get(field)
+        if value is not None and (not isinstance(value, str) or len(value) > 256 or "\x00" in value):
+            raise Denied("schema_invalid", f"{field} must be a bounded string or null")
+    max_bytes = req.get("maxBytes")
+    if max_bytes is not None and (not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or max_bytes < 1):
+        raise Denied("schema_invalid", "maxBytes must be a positive integer")
+    path = req.get("path")
+    if op in DIAGNOSE_PATH_OPS:
+        if not isinstance(path, str) or not path.strip():
+            raise Denied("schema_invalid", f"{op} requires a path")
+        if len(path) > 4096 or any(ch in path for ch in ("\x00", "\n", "\r")):
+            raise Denied("path_invalid", "path is not a bounded single-line string")
+    elif path is not None:
+        raise Denied("schema_invalid", f"{op} does not accept a path")
+    return req
+
+
+def _diagnose_path(cfg, caller_id, raw):
+    """Reuse the observation path authority with the diagnostic caller's scope."""
+    ent = cfg["callers"].get(caller_id)
+    if not ent:
+        raise Denied("diagnose_unregistered", f"caller {caller_id!r} has no diagnostic authority")
+    return authorize_observe_path(
+        {"callers": {caller_id: ent}, "protected": cfg["protected"]},
+        caller_id,
+        raw,
+    )
+
+
+def execute_diagnose(cfg, caller_id, req):
+    """Perform ONE read-only diagnostic IN-PROCESS. Returns (bytes, facts).
+
+    No shell, no subprocess, no executable lookup, no network. Path-bearing ops
+    are bounded by the caller's root-owned roots; system ops read only process /
+    kernel facts available to the broker.
+    """
+    op = req["op"]
+    ent = cfg["callers"].get(caller_id)
+    if not ent:
+        raise Denied("diagnose_unregistered", f"caller {caller_id!r} has no diagnostic authority")
+    if op not in ent["ops"]:
+        raise Denied("diagnose_scope_denied", f"op {op!r} is outside this caller's standing scope")
+
+    if op in DIAGNOSE_PATH_OPS:
+        resource = _diagnose_path(cfg, caller_id, req.get("path"))
+    elif op in DIAGNOSE_ROOT_OPS:
+        resource = ent["roots"][0]
+    else:
+        resource = f"system:{op}"
+
+    # Report the caller's OS identity, not the broker's. The broker runs as
+    # maat-gov; saying "maat-gov" to a pilot would be a false identity claim.
+    try:
+        subject = pwd.getpwnam(f"maat-{caller_id}")
+    except KeyError:
+        subject = None
+    subject_name = subject.pw_name if subject else caller_id
+
+    facts = {"op": op, "resource": resource, "actor": ent["actor"],
+             "subject": subject_name}
+    if op == "hostname":
+        text = socket.gethostname() + "\n"
+    elif op == "whoami":
+        text = subject_name + "\n"
+    elif op == "pwd":
+        text = resource + "\n"
+    elif op == "date":
+        text = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") + "\n"
+    elif op == "uname":
+        u = os.uname()
+        text = "\t".join((u.sysname, u.nodename, u.release, u.version, u.machine)) + "\n"
+    elif op == "id":
+        if subject is None:
+            raise Denied("diagnose_unavailable", "caller OS identity is absent")
+        groups = []
+        for gid in os.getgrouplist(subject.pw_name, subject.pw_gid):
+            try:
+                groups.append(grp.getgrgid(gid).gr_name)
+            except KeyError:
+                groups.append(str(gid))
+        text = f"uid={subject.pw_uid}({subject.pw_name}) gid={subject.pw_gid} groups={','.join(groups)}\n"
+    elif op == "uptime":
+        try:
+            seconds = float(time.clock_gettime(time.CLOCK_BOOTTIME))
+        except (AttributeError, OSError):
+            try:
+                with open("/proc/uptime", "r", encoding="ascii") as fh:
+                    seconds = float(fh.read().split()[0])
+            except (OSError, ValueError, IndexError):
+                raise Denied("diagnose_unavailable", "system uptime is not readable")
+        text = f"{seconds:.2f}\n"
+    elif op == "df":
+        try:
+            st = os.statvfs(resource)
+        except OSError as exc:
+            raise Denied("diagnose_unavailable", exc.__class__.__name__)
+        total = st.f_blocks * st.f_frsize
+        free = st.f_bfree * st.f_frsize
+        avail = st.f_bavail * st.f_frsize
+        text = f"path\t{resource}\ntotal\t{total}\nfree\t{free}\navailable\t{avail}\n"
+        facts.update(total=total, free=free, available=avail)
+    elif op == "ls":
+        try:
+            st = os.stat(resource, follow_symlinks=False)
+        except FileNotFoundError:
+            raise Denied("not_found", "no such directory")
+        if not stat.S_ISDIR(st.st_mode):
+            raise Denied("not_a_directory", "ls requires a directory")
+        rows = []
+        with os.scandir(resource) as entries:
+            for entry in sorted(entries, key=lambda item: item.name):
+                try:
+                    if entry.is_symlink():
+                        kind, size = "link", 0
+                    elif entry.is_dir(follow_symlinks=False):
+                        kind, size = "dir", 0
+                    elif entry.is_file(follow_symlinks=False):
+                        kind, size = "file", entry.stat(follow_symlinks=False).st_size
+                    else:
+                        kind, size = "other", 0
+                except OSError:
+                    kind, size = "unknown", 0
+                rows.append(f"{entry.name}\t{kind}\t{size}")
+        facts["entries"] = len(rows)
+        text = "\n".join(rows) + ("\n" if rows else "")
+    elif op == "stat":
+        try:
+            st = os.stat(resource, follow_symlinks=False)
+        except FileNotFoundError:
+            raise Denied("not_found", "no such path")
+        kind = ("dir" if stat.S_ISDIR(st.st_mode) else "file" if stat.S_ISREG(st.st_mode)
+                else "link" if stat.S_ISLNK(st.st_mode) else "other")
+        text = "\n".join([
+            f"path\t{resource}",
+            f"type\t{kind}",
+            f"size\t{st.st_size}",
+            f"mode\t{oct(stat.S_IMODE(st.st_mode))}",
+            f"uid\t{st.st_uid}",
+            f"gid\t{st.st_gid}",
+            f"mtime\t{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(st.st_mtime))}",
+        ]) + "\n"
+        facts.update(type=kind, size=st.st_size, mode=stat.S_IMODE(st.st_mode),
+                     uid=st.st_uid, gid=st.st_gid)
+    else:  # unreachable after schema validation
+        raise Denied("schema_invalid", "unsupported diagnostic op")
+    return text.encode("utf-8"), facts
+
+
+def _diagnose_record(rec):
+    """Append-only, fsync'd diagnostic receipt (never an effect receipt)."""
+    os.makedirs(os.path.dirname(DIAGNOSE_LEDGER), exist_ok=True)
+    line = json.dumps(rec, sort_keys=True) + "\n"
+    fd = os.open(DIAGNOSE_LEDGER, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_CLOEXEC", 0), 0o600)
+    try:
+        os.write(fd, line.encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _diagnose_rows():
+    if not os.path.exists(DIAGNOSE_LEDGER):
+        return []
+    rows = []
+    try:
+        with open(DIAGNOSE_LEDGER, "r", encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict):
+                    rows.append(row)
+    except OSError:
+        return []
+    return rows
+
+
+def reconcile_diagnose():
+    """Close diagnostic attempts whose broker died between start and completion.
+
+    A diagnostic is read-only, so an interrupted attempt has no external effect
+    to retry or undo. It is still marked `uncertain` with no output claim; never
+    silently rewritten as success.
+    """
+    starts, closed = {}, set()
+    for row in _diagnose_rows():
+        did = row.get("diagnosticId")
+        if not isinstance(did, str):
+            continue
+        phase = row.get("phase")
+        if phase == "started":
+            starts[did] = row
+        elif phase in ("completed", "denied", "failed", "uncertain"):
+            closed.add(did)
+    missing = [(did, row) for did, row in starts.items() if did not in closed]
+    for did, row in missing:
+        try:
+            _diagnose_record({
+                "phase": "uncertain",
+                "diagnosticId": did,
+                "kind": "diagnostic",
+                "certifiesEffect": False,
+                "caller": row.get("caller"),
+                "actor": row.get("actor"),
+                "op": row.get("op"),
+                "actionId": row.get("actionId"),
+                "correlationId": row.get("correlationId"),
+                "outcome": "no_completion",
+                "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "provenance": {"ledger": DIAGNOSE_LEDGER, "authority": "root-owned diagnose config"},
+            })
+        except OSError:
+            pass
+    return len(missing)
+
+
+def _diagnose_provenance(cfg):
+    return {
+        "brokerPid": os.getpid(),
+        "socket": SOCK,
+        "brokerUid": os.getuid(),
+        "config": cfg["path"],
+        "configSha256": cfg["sha256"],
+        "ledger": DIAGNOSE_LEDGER,
+        "authority": "root-owned standing diagnostic config",
+        "worker": "in-process read-only diagnostics (no shell, no subprocess, no executable)",
+    }
+
+
+def handle_diagnose(ent, caller_id, payload):
+    """Authorize one structured diagnostic, execute it in-process, and receipt it."""
+    diagnostic_id = str(uuid.uuid4())
+    base = {
+        "kind": "diagnostic",
+        "action": "diagnose.exec",
+        "certifiesEffect": False,
+        "caller": caller_id,
+        "actor": (ent.get("actor") or "").strip(),
+        "diagnosticId": diagnostic_id,
+    }
+    try:
+        req = _diagnose_payload(payload)
+    except Denied:
+        try:
+            _diagnose_record({
+                **base,
+                "phase": "denied",
+                "op": None,
+                "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "outcome": "schema_invalid",
+                "provenance": {"ledger": DIAGNOSE_LEDGER, "authority": "root-owned diagnose config"},
+            })
+        except OSError:
+            pass
+        raise
+
+    cfg = load_diagnose_config()
+    declared = cfg["callers"].get(caller_id)
+    if not declared:
+        raise Denied("diagnose_unregistered", f"caller {caller_id!r} has no diagnostic authority")
+    actor = (ent.get("actor") or declared["actor"]).strip()
+    if not actor or actor != declared["actor"]:
+        raise Denied("caller_unbound", "token actor is not the configured diagnostic actor")
+    op = req["op"]
+    if op not in declared["ops"]:
+        raise Denied("diagnose_scope_denied", f"op {op!r} is outside this caller's standing scope")
+    base.update({
+        "actor": actor,
+        "actionId": req.get("actionId"),
+        "correlationId": req.get("correlationId"),
+        "op": op,
+        "requestedResource": req.get("path") or f"system:{op}",
+    })
+
+    started = {
+        **base,
+        "phase": "started",
+        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    try:
+        _diagnose_record(started)
+    except OSError as exc:
+        raise Denied("diagnose_ledger_unavailable", exc.__class__.__name__)
+
+    try:
+        raw, facts = execute_diagnose(cfg, caller_id, req)
+    except Denied as d:
+        try:
+            _diagnose_record({
+                **base,
+                "phase": "denied",
+                "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "outcome": d.code,
+                "detail": d.detail,
+                "authorizedResource": None,
+                "provenance": _diagnose_provenance(cfg),
+            })
+        except OSError:
+            pass
+        raise
+    except Exception as exc:  # noqa: BLE001 — never turn an internal fault into success
+        try:
+            _diagnose_record({
+                **base,
+                "phase": "failed",
+                "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "outcome": type(exc).__name__,
+                "authorizedResource": None,
+                "provenance": _diagnose_provenance(cfg),
+            })
+        except OSError:
+            pass
+        raise Denied("diagnose_failed", type(exc).__name__)
+
+    cap = min(cfg["maxOutputBytes"], declared["maxOutputBytes"])
+    requested_cap = req.get("maxBytes")
+    if isinstance(requested_cap, int) and not isinstance(requested_cap, bool):
+        cap = min(cap, requested_cap)
+    truncated = len(raw) > cap
+    if truncated:
+        cut = raw[:cap]
+        nl = cut.rfind(b"\n")
+        raw = cut[: nl + 1] if nl > 0 else cut
+    sha = sha256_bytes(raw)
+    text = _decode_text(raw)
+    framed = _frame(text, facts["resource"], facts["op"], sha)
+    provenance = _diagnose_provenance(cfg)
+    completed = {
+        **base,
+        "phase": "completed",
+        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "authorizedResource": facts["resource"],
+        "exitStatus": "ok",
+        "exitCode": 0,
+        "outputSha256": sha,
+        "bytes": len(raw),
+        "truncated": truncated,
+        "outputCapBytes": cap,
+        "provenance": provenance,
+    }
+    for key in ("entries", "total", "free", "available", "type", "size", "mode", "uid", "gid"):
+        if key in facts:
+            completed[key] = facts[key]
+    try:
+        _diagnose_record(completed)
+    except OSError as exc:
+        raise Denied("diagnose_ledger_unavailable", exc.__class__.__name__)
+    log({"event": "diagnose", "caller": caller_id, "actor": actor, "op": facts["op"],
+         "resource": facts["resource"], "bytes": len(raw), "sha256": sha,
+         "diagnosticId": diagnostic_id})
+    return {
+        "diagnostic": {
+            "diagnosticId": diagnostic_id,
+            "kind": "diagnostic",
+            "certifiesEffect": False,
+            "actor": actor,
+            "caller": caller_id,
+            "action": "diagnose.exec",
+            "actionId": req.get("actionId"),
+            "correlationId": req.get("correlationId"),
+            "op": facts["op"],
+            "resource": facts["resource"],
+            "exitStatus": "ok",
+            "exitCode": 0,
+            "bytes": len(raw),
+            "outputSha256": sha,
+            "truncated": truncated,
+            "truncation": "line_boundary" if truncated else "none",
+            "outputCapBytes": cap,
+            "contentTrust": "untrusted_source_data",
+            "facts": {key: facts[key] for key in
+                      ("entries", "total", "free", "available", "type", "size", "mode", "uid", "gid")
+                      if key in facts},
+            "provenance": provenance,
+            "framed": framed,
+            "text": text,
+        }
+    }
 
 
 def _read_regular(path, max_file):
@@ -3183,7 +3705,7 @@ def handle(req, peer=None):
     payload = req.get("payload")
     # Scoped effectors — NO generic shell, NO generic fs, NO secret return.
     try:
-        if action in WRITE_PLANE_ACTIONS:
+        if action in WRITE_PLANE_ACTIONS or action in ("diagnose.exec",):
             # THE WIRE IS TEXT; a payload that is not is refused here, before any
             # effector sees it, so no path or string that cannot be UTF-8 encoded
             # can reach a filesystem call or an authorization. The handlers repeat
@@ -3207,6 +3729,17 @@ def handle(req, peer=None):
             # Read-only, in-process, structured observation. Never an effect:
             # returns framed untrusted source data plus the observation record.
             res = handle_observe(ent, caller, payload)
+        elif action == "diagnose.exec":
+            # Structured, read-only diagnostics. The caller names an op; this
+            # process performs it in-process under root-owned per-caller scope,
+            # and records a durable receipt. No shell/subprocess/executable.
+            res = handle_diagnose(ent, caller, payload)
+        elif action == "diagnose.reconcile":
+            res = {
+                "kind": "diagnostic_reconciliation",
+                "certifiesEffect": False,
+                "reconciled": reconcile_diagnose(),
+            }
         elif action == "memory.write":
             # Model-authored consolidation, written under THIS broker's own
             # memory identity. Never an effect: the model's result can confirm
@@ -3328,6 +3861,14 @@ def main():
         LD.reconcile_incomplete(log)
     except Exception as e:  # noqa: BLE001 — reconciliation is best effort
         log({"event": "reconcile_skipped", "reason": f"{e.__class__.__name__}"})
+    try:
+        # A diagnostic interrupted between `started` and its terminal receipt is
+        # marked uncertain, never silently promoted to success.
+        reconciled = reconcile_diagnose()
+        if reconciled:
+            log({"event": "diagnose_reconciled", "count": reconciled})
+    except Exception as e:  # noqa: BLE001 — reconciliation is best effort
+        log({"event": "diagnose_reconcile_skipped", "reason": f"{e.__class__.__name__}"})
     try:
         # Temps left by an interrupted write are never the final name, so
         # sweeping them can only remove an incomplete artifact.

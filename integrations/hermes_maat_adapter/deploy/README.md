@@ -22,6 +22,26 @@ equal the repository bytes.
 One supervised effector per agent runs as `maat-effector@<agent>.service`; the pilot
 launchers only assert the socket exists and never spawn or unlink it.
 
+## Governed diagnostics (diagnose.exec)
+
+`maat_diagnose` is a structured, read-only carrier tool. Its handler sends one
+closed-schema request to the broker's `diagnose.exec` action; the broker performs
+the operation in-process and writes an fsync'd, non-effect receipt. There is **no**
+command string, argv, executable name, environment, cwd, uid, or redirect field,
+and no shell/subprocess on either plane.
+
+| source | installed | owner/mode |
+|---|---|---|
+| `diagnose.json` | `/etc/maat/diagnose.json` | root:root 0644 |
+
+`diagnose.json` is the root-owned standing authority: each caller has an explicit
+`ops` set, `roots` for `pwd`/`df`/`ls`/`stat`, an optional UTC `expiresAt`, and a
+per-caller output cap. To enable the broker action, run
+`deploy/enable-diagnose-actions.py` as root; it preserves the token file's owner,
+mode and secret values and adds only the action names. The broker must be restarted
+to load the amended `broker.py`; do that one instance at a time, and only in a
+window that does not interrupt an active gateway.
+
 ## Recovery (rebuild the pilot from source)
 
 ```

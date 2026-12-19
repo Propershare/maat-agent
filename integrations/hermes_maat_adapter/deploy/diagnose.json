@@ -1,0 +1,84 @@
+{
+  "schema": "maat-diagnose/1",
+  "comment": "Root-owned standing authority for structured, read-only diagnostics. Ops are a closed vocabulary; roots bound path ops; expiresAt is UTC ISO-8601.",
+  "callers": {
+    "hermes": {
+      "actor": "hermes-pilot",
+      "ops": [
+        "hostname",
+        "whoami",
+        "pwd",
+        "date",
+        "uname",
+        "id",
+        "uptime",
+        "df",
+        "ls",
+        "stat"
+      ],
+      "roots": [
+        "/var/lib/maat/agents/hermes/work"
+      ],
+      "maxOutputBytes": 65536,
+      "expiresAt": "2027-12-31T00:00:00Z"
+    },
+    "imhotep": {
+      "actor": "imhotep-stash",
+      "ops": [
+        "hostname",
+        "whoami",
+        "pwd",
+        "date",
+        "uname",
+        "id",
+        "uptime",
+        "df",
+        "ls",
+        "stat"
+      ],
+      "roots": [
+        "/var/lib/maat/agents/imhotep/work"
+      ],
+      "maxOutputBytes": 65536,
+      "expiresAt": "2027-12-31T00:00:00Z"
+    },
+    "data": {
+      "actor": "data-drive",
+      "ops": [
+        "hostname",
+        "whoami",
+        "pwd",
+        "date",
+        "uname",
+        "id",
+        "uptime",
+        "df",
+        "ls",
+        "stat"
+      ],
+      "roots": [
+        "/var/lib/maat/agents/data/work"
+      ],
+      "maxOutputBytes": 65536,
+      "expiresAt": "2027-12-31T00:00:00Z"
+    }
+  },
+  "protectedPrefixes": [
+    "/etc/maat",
+    "/opt/maat",
+    "/var/lib/maat/secrets",
+    "/var/lib/maat/broker",
+    "/var/lib/maat/journals",
+    "/var/lib/maat/evidence",
+    "/var/lib/maat/gov",
+    "/var/lib/maat/govhome",
+    "/var/lib/maat/identity",
+    "/var/lib/maat/state",
+    "/var/lib/maat/memory",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/root"
+  ],
+  "maxOutputBytes": 65536
+}

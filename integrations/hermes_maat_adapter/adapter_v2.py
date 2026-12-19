@@ -29,7 +29,7 @@ from .guard_client_v2 import GuardClient, GuardUnavailable, GuardVerdict
 
 READ_ONLY = frozenset({"read_file", "search_files", "web_search", "web_extract", "vision_analyze",
                        "skills_list", "skill_view", "todo_list", "session_search", "fact_store",
-                       "memory_search"})
+                       "memory_search", "maat_diagnose"})
 SHELL = frozenset({"terminal", "shell", "bash", "run_command", "exec"})
 DELEGATION = frozenset({"delegate_task", "subagent", "spawn_agent"})
 CRON = frozenset({"cronjob_manage", "cron_create", "schedule_job"})
@@ -62,47 +62,16 @@ def classify(tool_name: str) -> tuple[str, str, str]:
 
 WRITE_KINDS = frozenset({"write", "file_write", "write_file"})
 
-_OBSERVE_ROOTS = ("/var/lib/maat/agents/imhotep", "/mnt/stash/imhotep-home/hermes")
-_OBSERVE_CMDS = frozenset({"hostname", "whoami", "pwd", "date", "uname", "id", "ls", "echo", "uptime", "df"})
-_SHELL_META = ("|", ">", "<", "&", "`", "\n", "\r", "eval", "exec", "sudo", "rm ", "mv ", "cp ", "chmod", "chown", "sed -i", "tee ")
+# Structured diagnostics are a CLOSED schema. There is deliberately no command,
+# argv, executable, env, cwd, uid, or redirect field; the broker performs the op
+# in-process under a root-owned per-caller scope. Kept in sync with broker.py's
+# DIAGNOSE_OPS/DIAGNOSE_PATH_OPS.
+DIAGNOSE_OPS = frozenset({"hostname", "whoami", "pwd", "date", "uname", "id",
+                          "uptime", "df", "ls", "stat"})
+DIAGNOSE_PATH_OPS = frozenset({"df", "ls", "stat"})
+DIAGNOSE_KEYS = frozenset({"op", "path", "maxBytes", "actionId", "correlationId"})
 
-def observe_only(command: str) -> bool:
-    """True only for a strictly read-only shell command line (observation).
 
-    Conservative allowlist: every ';'-separated segment must start with an allowlisted
-    read-only program; no pipes, redirection, background, backticks or nested shells.
-    $(cmd) is allowed only when cmd itself is an allowlisted read-only program.
-    """
-    c = (command or "").strip()
-    if not c or any(m in c for m in _SHELL_META):
-        return False
-    import re as _re
-    for seg in c.split(";"):
-        seg = seg.strip()
-        if not seg:
-            continue
-        for sub in _re.findall(r"\$\(([^)]*)\)", seg):
-            stoks = sub.strip().split()
-            if not stoks or stoks[0] not in _OBSERVE_CMDS:
-                return False
-            for arg in stoks[1:]:
-                if any(ch in arg for ch in "*?[~`") or ".." in arg:
-                    return False
-                if arg.startswith("/") and not arg.startswith(_OBSERVE_ROOTS):
-                    return False
-        body = _re.sub(r"\$\([^)]*\)", "", seg).strip()
-        toks = body.split()
-        word = (toks[0] if toks else "")
-        if word not in _OBSERVE_CMDS:
-            return False
-        for arg in toks[1:]:
-            if any(ch in arg for ch in "*?[~`"):
-                return False          # no glob / tilde / command substitution expansion
-            if ".." in arg:
-                return False
-            if arg.startswith("/") and not arg.startswith(_OBSERVE_ROOTS):
-                return False          # no absolute path outside the authorised workspace
-    return True
 
 
 @dataclass
@@ -159,8 +128,6 @@ class MaatAdapterV2:
     def authorize(self, tool_name: str, args: dict[str, Any] | None = None) -> tuple[bool, str, dict[str, Any]]:
         args = args or {}
         surface, kind, risk = classify(tool_name)
-        if kind == "shell.exec" and observe_only(str(args.get("command") or args.get("cmd") or "")):
-            kind, risk = "observe", "low"  # existing Ma'at observe path (guard allows read/observe low)
         resource = str(args.get("path") or args.get("file_path") or args.get("command") or tool_name)
         action_id = os.environ.get("MAAT_RESUME_ACTION_ID") or ""
         attempt_id = os.environ.get("MAAT_RESUME_ATTEMPT") or ""
@@ -380,6 +347,51 @@ class MaatAdapterV2:
         if time.time() > float(_exp):
             return "", "approval expired"
         return str(tok), "operator approval matches action, attempt, resource, content hash, expiry (signature verified)"
+
+    # governed structured diagnostics (no shell, no executable substitution)
+    def diagnose(self, args: Any) -> str:
+        """Call the broker's `diagnose.exec` with a closed, typed request.
+
+        This is the ONLY diagnostic path. The adapter does not spawn a shell,
+        resolve an executable, expand a variable, or touch the filesystem:
+        authority and execution both live in the trusted broker. Fail closed.
+        """
+        if not isinstance(args, dict):
+            return json.dumps({"ok": False, "error": "diagnose args must be an object"})
+        unknown = set(args) - DIAGNOSE_KEYS
+        if unknown:
+            return json.dumps({"ok": False, "error": f"diagnose rejects keys: {sorted(unknown)}"})
+        op = args.get("op")
+        if not isinstance(op, str) or op not in DIAGNOSE_OPS:
+            return json.dumps({"ok": False, "error": "diagnose op is not allowlisted"})
+        path = args.get("path")
+        if op in DIAGNOSE_PATH_OPS:
+            if not isinstance(path, str) or not path.startswith("/") or "\x00" in path or "\n" in path or "\r" in path:
+                return json.dumps({"ok": False, "error": f"{op} requires an absolute bounded path"})
+        elif path is not None:
+            return json.dumps({"ok": False, "error": f"{op} does not accept a path"})
+        max_bytes = args.get("maxBytes")
+        if max_bytes is not None and (not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or max_bytes < 1):
+            return json.dumps({"ok": False, "error": "maxBytes must be a positive integer"})
+        payload: dict[str, Any] = {"op": op}
+        if path is not None:
+            payload["path"] = path
+        if max_bytes is not None:
+            payload["maxBytes"] = max_bytes
+        try:
+            resp = self.broker.call("diagnose.exec", payload)
+        except BrokerUnavailable as exc:
+            return json.dumps({"ok": False, "error": f"broker unavailable: {exc}", "state": "blocked_broker_unavailable"})
+        if not isinstance(resp, dict) or resp.get("ok") is not True:
+            return json.dumps({"ok": False, "error": str((resp or {}).get("error") or "diagnose refused"),
+                               "detail": str((resp or {}).get("detail") or "")})
+        result = resp.get("result") if isinstance(resp.get("result"), dict) else {}
+        diag = result.get("diagnostic") if isinstance(result.get("diagnostic"), dict) else {}
+        if not diag or diag.get("certifiesEffect") is not False or diag.get("kind") != "diagnostic":
+            return json.dumps({"ok": False, "error": "broker returned no non-effect diagnostic receipt"})
+        # `framed` labels the result as untrusted source data. Never return a
+        # bare broker envelope: only the diagnostic payload escapes.
+        return str(diag.get("framed") or diag.get("text") or "")
 
     # hooks
     def pre_tool_call(self, tool_name: str = "", args: Any = None, **_: Any) -> dict[str, str] | None:
