@@ -78,6 +78,20 @@ OPTION-C GOVERNED MEMORY (actions `memory.write` / `memory.recall`):
   broker identity's own rows, and any row naming another agent is dropped here.
   A memory write is NEVER an effect: it cannot produce `effect_verified`.
 
+OPTION-D GOVERNED DIAGNOSTICS (action `diagnose.exec`):
+  A STRUCTURED, read-only diagnostic capability. The caller names one op from
+  hostname|whoami|pwd|date|uname|id|uptime|df|ls|stat and, only for
+  df|ls|stat, one absolute path. The broker performs the whole operation
+  IN-PROCESS with Python stdlib: no shell, no subprocess, no executable lookup,
+  no environment/cwd/uid field, and no network. Authority is a ROOT-OWNED
+  per-caller standing config (`MAAT_DIAGNOSE_FILE`) with explicit ops, roots,
+  optional UTC expiry and output caps. Path ops reuse the observation path
+  authority (registered root, protected-prefix denial, realpath == normpath);
+  every attempt gets a `started` receipt and a terminal completed/denied/failed
+  receipt in an fsync'd ledger. Startup reconciliation marks an interrupted
+  attempt `uncertain`; it never promotes it to success. A diagnostic is never
+  an effect (`certifiesEffect: false`).
+
 TRANSPORT (governed memory):
   `unix:///run/maat-memory/bridge.sock` is the DEFAULT and the only transport
   the certified posture can reach (AF_UNIX only, no IP traffic). The broker

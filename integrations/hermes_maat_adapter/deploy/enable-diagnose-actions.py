@@ -58,7 +58,8 @@ def main() -> int:
             os.chmod(tmp, st.st_mode & 0o7777)
             os.chown(tmp, st.st_uid, st.st_gid)
             os.replace(tmp, path)
-            print(f"updated {agent}: {', '.join(a for _, a in changed if _ == agent)}")
+            labels = [action for caller, action in changed if caller == agent]
+            print(f"updated {agent}: {', '.join(labels)}")
         finally:
             if os.path.exists(tmp):
                 os.unlink(tmp)
