@@ -17,7 +17,7 @@ one file per request and refuses any effect the broker has not validated:
      directory fsynced. On refusal the temp is unlinked: no effect, ever.
 """
 
-import base64, hashlib, json, os, socket, struct, sys, time
+import base64, hashlib, json, os, socket, stat, struct, sys, time, uuid
 
 JOURNAL = os.environ.get("MAAT_EFFECTOR_JOURNAL", "/var/lib/maat/agents/hermes/journal/effector-journal.jsonl")
 
@@ -61,10 +61,24 @@ def reconcile():
     """Re-observe disk for every intent whose effect was never certified.
 
     Never marks an intent complete without the file itself matching the intent's
-    sha256/bytes at the intended path.
+    sha256/bytes at the intended path. An interrupted overwrite is restored from
+    its hardlink backup: an unverified replacement is never left in place.
     """
     for it in _intents():
         path, tmp = it["path"], it.get("temp")
+        backup = it.get("backup")
+        if backup:
+            try:
+                os.replace(backup, path)
+                journal({"phase": "reconciled", "intentId": it["intentId"],
+                         "outcome": "restored_previous", "path": path})
+                sys.stderr.write("maat-effector: reconciled intent %s — restored previous file\n" % it["intentId"])
+                continue
+            except OSError:
+                journal({"phase": "reconciled", "intentId": it["intentId"],
+                         "outcome": "restore_failed", "path": path})
+                sys.stderr.write("maat-effector: reconciled intent %s — restore failed\n" % it["intentId"])
+                continue
         ok = False
         try:
             st = os.stat(path)
@@ -116,6 +130,16 @@ def resolve_under_work(path: str) -> tuple[int, str]:
         raise ValueError("path_component_not_allowed")
 
 
+def _signature(st):
+    return {
+        "dev": st.st_dev,
+        "ino": st.st_ino,
+        "size": st.st_size,
+        "mtimeNs": st.st_mtime_ns,
+        "type": stat.S_IFMT(st.st_mode),
+    }
+
+
 def handle(req, conn):
     if req.get("op") != "write":
         raise ValueError("no_such_operation")
@@ -123,6 +147,8 @@ def handle(req, conn):
     authz_id = str(req.get("authorizationId") or "")
     attempt = str(req.get("attemptId") or "")
     corr = str(req.get("correlationId") or "")
+    overwrite = req.get("overwrite") is True
+    destination = req.get("destination")
     if not (action_id and authz_id and attempt):
         raise ValueError("missing_authorization")
     path = str(req.get("path") or "")
@@ -135,6 +161,7 @@ def handle(req, conn):
     dfd, name = resolve_under_work(path)
     tmp = f".{name}.maat-tmp-{os.getpid()}"
     intent_id = "%s:%s" % (authz_id[:8], os.getpid())
+    backup = None
     try:
         # 1. stage the artifact (not yet the final effect)
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=dfd)
@@ -145,17 +172,42 @@ def handle(req, conn):
         finally:
             os.close(fd)
         st = os.stat(tmp, dir_fd=dfd)
+        old = None
+        try:
+            old = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        except FileNotFoundError:
+            old = None
+        if old is not None:
+            if not overwrite:
+                journal({"phase": "aborted", "intentId": intent_id, "outcome": "destination_exists"})
+                return {"ok": False, "error": "destination_exists"}
+            if not isinstance(destination, dict):
+                journal({"phase": "aborted", "intentId": intent_id,
+                         "outcome": "destination_signature_missing"})
+                return {"ok": False, "error": "destination_signature_missing"}
+            if _signature(old) != destination:
+                journal({"phase": "aborted", "intentId": intent_id,
+                         "outcome": "destination_changed"})
+                return {"ok": False, "error": "destination_changed"}
+            if not stat.S_ISREG(old.st_mode):
+                journal({"phase": "aborted", "intentId": intent_id,
+                         "outcome": "destination_not_regular"})
+                return {"ok": False, "error": "destination_not_regular"}
+            backup_name = f".{name}.maat-backup-{os.getpid()}-{uuid.uuid4().hex[:12]}"
+            backup = os.path.join(os.path.dirname(path), backup_name)
+            try:
+                os.link(name, backup_name, src_dir_fd=dfd, dst_dir_fd=dfd, follow_symlinks=False)
+                os.fsync(dfd)
+            except OSError as exc:
+                backup = None
+                journal({"phase": "aborted", "intentId": intent_id,
+                         "outcome": "backup_failed", "detail": type(exc).__name__})
+                return {"ok": False, "error": "backup_failed"}
         # 2. durable EXECUTION INTENT before any final effect
         journal({"phase": "intent", "intentId": intent_id, "authorizationId": authz_id,
                  "attemptId": attempt, "actionId": action_id, "path": path, "temp": tmp,
-                 "sha256": digest, "bytes": len(blob), "mode": mode, "uid": st.st_uid})
-        # destination must not already exist (write policy: overwrite false)
-        try:
-            os.stat(name, dir_fd=dfd)
-            journal({"phase": "aborted", "intentId": intent_id, "outcome": "destination_exists"})
-            return {"ok": False, "error": "destination_exists"}
-        except FileNotFoundError:
-            pass
+                 "sha256": digest, "bytes": len(blob), "mode": mode, "uid": st.st_uid,
+                 "backup": backup, "overwrote": old is not None})
         if os.environ.get("MAAT_EFFECTOR_CRASH") == "intent":
             os._exit(9)
         # 3. FINAL EFFECT: rename into place, fsync the directory
@@ -170,7 +222,7 @@ def handle(req, conn):
             return {"ok": False, "error": "final_artifact_mismatch"}
         journal({"phase": "effect", "intentId": intent_id, "path": path, "sha256": digest,
                  "bytes": len(on_disk), "mode": int(fin.st_mode & 0o777), "uid": fin.st_uid,
-                 "gid": fin.st_gid, "nlink": fin.st_nlink})
+                 "gid": fin.st_gid, "nlink": fin.st_nlink, "overwrote": old is not None})
         if os.environ.get("MAAT_EFFECTOR_CRASH") == "effect":
             os._exit(9)
         # 5. VERIFIED COMPLETION: settle with the independently observed artifact only now
@@ -180,19 +232,36 @@ def handle(req, conn):
             "sha256": digest, "bytes": len(on_disk), "mode": mode,
             "uid": fin.st_uid, "gid": fin.st_gid, "nlink": fin.st_nlink})
         if reply.get("ok") is not True:
-            # authorization did not certify the artifact: remove it (this request created
-            # it; overwrite is false so nothing of value is destroyed) -> net no effect
+            # Authorization did not certify the artifact. Restore the previous
+            # file when this was an overwrite; a create is simply removed.
+            restored = False
+            if backup:
+                try:
+                    os.replace(backup, path)
+                    os.fsync(dfd)
+                    backup = None
+                    restored = True
+                except OSError:
+                    pass
+            if not restored:
+                try:
+                    os.unlink(name, dir_fd=dfd)
+                    os.fsync(dfd)
+                except OSError:
+                    pass
+            journal({"phase": "aborted", "intentId": intent_id, "outcome": "settle_refused",
+                     "detail": reply.get("error"), "detail2": reply.get("detail"),
+                     "effect": "restored_previous" if restored else "rolled_back"})
+            return {"ok": False, "error": "broker_refused_settlement",
+                    "detail": reply.get("error"), "detail2": reply.get("detail"),
+                    "effect": "restored_previous" if restored else "rolled_back", "certified": False}
+        if backup:
             try:
-                os.unlink(name, dir_fd=dfd)
+                os.unlink(backup)
                 os.fsync(dfd)
             except OSError:
                 pass
-            journal({"phase": "aborted", "intentId": intent_id, "outcome": "settle_refused",
-                     "detail": reply.get("error"), "detail2": reply.get("detail"),
-                     "effect": "rolled_back"})
-            return {"ok": False, "error": "broker_refused_settlement",
-                    "detail": reply.get("error"), "detail2": reply.get("detail"),
-                    "effect": "rolled_back", "certified": False}
+            backup = None
         journal({"phase": "settled", "intentId": intent_id, "authorizationId": authz_id})
         return {"ok": True, "sha256": digest, "bytes": len(on_disk), "mode": int(fin.st_mode & 0o777),
                 "uid": fin.st_uid, "gid": fin.st_gid, "path": path, "settled": True}
@@ -201,6 +270,11 @@ def handle(req, conn):
             os.unlink(tmp, dir_fd=dfd)
         except OSError:
             pass
+        if backup:
+            try:
+                os.unlink(backup)
+            except OSError:
+                pass
         os.close(dfd)
 
 

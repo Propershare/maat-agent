@@ -14,7 +14,12 @@
         "uptime",
         "df",
         "ls",
-        "stat"
+        "stat",
+        "memory",
+        "storage",
+        "gpu",
+        "cpu",
+        "load"
       ],
       "roots": [
         "/var/lib/maat/agents/hermes/work"
@@ -34,7 +39,12 @@
         "uptime",
         "df",
         "ls",
-        "stat"
+        "stat",
+        "memory",
+        "storage",
+        "gpu",
+        "cpu",
+        "load"
       ],
       "roots": [
         "/var/lib/maat/agents/imhotep/work"
@@ -54,7 +64,12 @@
         "uptime",
         "df",
         "ls",
-        "stat"
+        "stat",
+        "memory",
+        "storage",
+        "gpu",
+        "cpu",
+        "load"
       ],
       "roots": [
         "/var/lib/maat/agents/data/work"

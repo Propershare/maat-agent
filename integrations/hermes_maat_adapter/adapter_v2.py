@@ -67,7 +67,8 @@ WRITE_KINDS = frozenset({"write", "file_write", "write_file"})
 # in-process under a root-owned per-caller scope. Kept in sync with broker.py's
 # DIAGNOSE_OPS/DIAGNOSE_PATH_OPS.
 DIAGNOSE_OPS = frozenset({"hostname", "whoami", "pwd", "date", "uname", "id",
-                          "uptime", "df", "ls", "stat"})
+                          "uptime", "df", "ls", "stat", "memory", "storage",
+                          "gpu", "cpu", "load"})
 DIAGNOSE_PATH_OPS = frozenset({"df", "ls", "stat"})
 DIAGNOSE_KEYS = frozenset({"op", "path", "maxBytes", "actionId", "correlationId"})
 
@@ -160,6 +161,19 @@ class MaatAdapterV2:
                                 "resource": resource, "actionId": action_id,
                                 "attempt": attempt_id, "correlationId": correlation_id}
 
+        # A patch is a read-modify-write of an EXISTING file. Materialize the
+        # exact resulting bytes before the broker is asked to authorize them;
+        # the broker still decides whether this caller may replace the path.
+        wire_args: dict[str, Any] = args
+        if (tool_name or "").strip().lower() == "patch":
+            _content, _perr = self._materialize_patch(resource, args)
+            if _perr:
+                self._record(tool=tool_name, state="blocked_patch_precondition", **meta)
+                return False, f"Ma'at patch not prepared: {_perr}", {
+                    **meta, "state": "blocked_patch_precondition"}
+            wire_args = {**args, "content": _content, "overwrite": True}
+            meta["patchBytes"] = len(_content.encode("utf-8"))
+
         if self.stop.engaged():
             reason = self.stop.reason()
             self._record(tool=tool_name, state="blocked_emergency_stop", **meta)
@@ -211,7 +225,7 @@ class MaatAdapterV2:
         try:
             release: Release = self.broker.release(
                 action_id=action_id, correlation_id=correlation_id, actor_id=self.config.actor_id,
-                operation=kind, resource=resource, params=args,
+                operation=kind, resource=resource, params=wire_args,
                 guard_correlation_id=verdict.correlation_id, attempt_id=attempt_id)
         except BrokerUnavailable as exc:
             meta["error"] = str(exc)
@@ -227,17 +241,19 @@ class MaatAdapterV2:
                     attempt=getattr(release, "attempt_id", ""))
         if kind in WRITE_KINDS and os.environ.get("MAAT_EFFECTOR_SOCKET"):
             _auth = ((release.raw.get("result") or {}).get("authorization") or {}) if isinstance(release.raw, dict) else {}
-            _content = args.get("content")
+            _content = wire_args.get("content")
             if not isinstance(_content, str):
                 _content = ""
             _ok, _why, _em = self._effector_write(
                 path=resource, content=_content, mode=_auth.get("mode", "600"),
                 action_id=action_id, attempt_id=attempt_id, authorization_id=release.receipt_id,
-                correlation_id=correlation_id)
+                correlation_id=correlation_id, overwrite=bool(_auth.get("overwrite")),
+                destination=_auth.get("destination"))
             meta.update(item=_em.get("effector"))
             if _ok:
                 meta["state"] = STATE_EXECUTE
-                self._record(tool=tool_name, state="effector_written", **meta)
+                self._record(tool=tool_name, state="effector_written", **{
+                    k: v for k, v in meta.items() if k != "state"})
                 # The effect already happened through the effector; the native tool
                 # must NOT run (the workspace is read-only inside the sandbox).
                 return False, (f"{_why}: {resource} ({len(_content.encode())} bytes, "
@@ -255,8 +271,44 @@ class MaatAdapterV2:
         self._record(tool=tool_name, state=STATE_EXECUTE, **meta)
         return True, f"released by Ma'at broker ({release.status} {release.receipt_id})", {**meta, "state": STATE_EXECUTE}
 
+    def _materialize_patch(self, path: str, args: dict[str, Any]) -> tuple[str, str]:
+        """Return the exact result bytes for an exact-string patch.
+
+        The caller's path is checked against the actor's own governed work root
+        BEFORE any read. The broker independently re-checks path authority and
+        content hash; this method is only the local content transform.
+        """
+        old = args.get("old_string")
+        new = args.get("new_string")
+        if not isinstance(old, str) or not isinstance(new, str) or not old:
+            return "", "old_string and new_string are required"
+        if args.get("replace_all") not in (None, False, True):
+            return "", "replace_all must be boolean"
+        try:
+            root = f"/var/lib/maat/agents/{str(self.config.actor_id).split('-', 1)[0]}/work"
+            canonical = os.path.realpath(os.path.expanduser(path))
+            root_real = os.path.realpath(root)
+            if canonical != root_real and not canonical.startswith(root_real + os.sep):
+                return "", "path is outside the governed work root"
+            with open(canonical, "r", encoding="utf-8") as fh:
+                text = fh.read()
+        except FileNotFoundError:
+            return "", "target file does not exist"
+        except OSError as exc:
+            return "", f"target file unreadable ({type(exc).__name__})"
+        count = text.count(old)
+        if count == 0:
+            return "", "old_string not found"
+        if count > 1 and not args.get("replace_all"):
+            return "", "old_string is not unique; pass replace_all=true explicitly"
+        result = text.replace(old, new, -1 if args.get("replace_all") else 1)
+        if result == text:
+            return "", "no change"
+        return result, ""
+
     def _effector_write(self, *, path: str, content: str, mode: Any, action_id: str,
-                        attempt_id: str, authorization_id: str, correlation_id: str) -> tuple[bool, str, dict[str, Any]]:
+                        attempt_id: str, authorization_id: str, correlation_id: str,
+                        overwrite: bool = False, destination: Any = None) -> tuple[bool, str, dict[str, Any]]:
         """Perform the authorized write through the Ma'at effector (not the agent).
 
         The governed workspace is mounted read-only in the agent sandbox; the effector
@@ -271,7 +323,8 @@ class MaatAdapterV2:
         req = {"op": "write", "path": path, "content_b64": _b64.b64encode(blob).decode(),
                "sha256": hashlib.sha256(blob).hexdigest(), "bytes": len(blob),
                "mode": mode, "actionId": action_id, "attemptId": attempt_id,
-               "authorizationId": authorization_id, "correlationId": correlation_id}
+               "authorizationId": authorization_id, "correlationId": correlation_id,
+               "overwrite": bool(overwrite), "destination": destination}
         try:
             with _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM) as s:
                 s.settimeout(60)

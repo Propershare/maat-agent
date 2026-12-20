@@ -105,7 +105,7 @@ TRANSPORT (governed memory):
   the socket bridge cross-checks it against the connecting uid via SO_PEERCRED
   and refuses a mismatch. The bearer token still decides the real identity.
 """
-import base64, binascii, datetime, errno, fcntl, hashlib, hmac, json, os, pwd, grp, re, socket, socketserver, stat, struct, sys, tempfile, time, urllib.error, urllib.parse, urllib.request, uuid
+import base64, binascii, datetime, errno, fcntl, glob, hashlib, hmac, json, os, pwd, grp, re, socket, socketserver, stat, struct, sys, tempfile, time, urllib.error, urllib.parse, urllib.request, uuid
 
 ENV = os.environ["MAAT_ENV"]
 SOCK = os.path.join(ENV, "run", "broker.sock")
@@ -156,14 +156,26 @@ DIAGNOSE_SCHEMA = "maat-diagnose/1"
 DIAGNOSE_OPS = (
     "hostname", "whoami", "pwd", "date", "uname", "id", "uptime",
     "df", "ls", "stat",
+    # hardware / storage facts for model-install decisions (no path input)
+    "memory", "storage", "gpu", "cpu", "load",
 )
 # Path-bearing ops: the path is mandatory and must resolve under the caller's
 # registered roots. `pwd` needs a root for its value but accepts no path.
 DIAGNOSE_PATH_OPS = ("df", "ls", "stat")
 DIAGNOSE_ROOT_OPS = ("pwd",)
+# Fixed mounts are inspected only by the structured `storage` op; the caller
+# cannot name a path and therefore cannot widen this list.
+DIAGNOSE_STORAGE_MOUNTS = (
+    "/", "/mnt/data_drive", "/mnt/ai_models", "/mnt/ai_backup", "/mnt/stash",
+)
 DIAGNOSE_KEYS = {"op", "path", "maxBytes", "actionId", "correlationId"}
 DIAGNOSE_DEFAULT_MAX_OUTPUT = 64 * 1024
 DIAGNOSE_MAX_OUTPUT = 256 * 1024
+DIAGNOSE_FACT_KEYS = (
+    "entries", "total", "free", "available", "type", "size", "mode", "uid", "gid",
+    "memTotalBytes", "memAvailableBytes", "swapTotalBytes", "swapFreeBytes",
+    "mounts", "cards", "nvidia", "model", "logicalCpus", "load1", "load5", "load15",
+)
 
 # --- governed memory (Option C) -----------------------------------------------
 # Memory is the Ma'at Memory mediator (write mint + identity-scoped bridge).
@@ -1366,6 +1378,149 @@ def _diagnose_path(cfg, caller_id, raw):
     )
 
 
+def _diagnose_read_text(path, cap=64 * 1024):
+    """Read a fixed kernel/proc file for a structured diagnostic.
+
+    The path is never caller-supplied. O_NOFOLLOW and a regular-file check keep
+    a symlink or device node from redirecting the read; the cap is enforced
+    before decode.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise Denied("diagnose_unavailable", f"{path}: {exc.__class__.__name__}")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise Denied("diagnose_unavailable", f"{path}: not a regular file")
+        chunks = []
+        remaining = cap + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _diagnose_memory():
+    # /proc/meminfo is hidden by ProcSubset=pid in the broker namespace; NUMA
+    # sysfs is available read-only and does not widen the process-inspection
+    # surface. Page counts from sysconf provide the availability figure.
+    values = {}
+    for path in sorted(glob.glob("/sys/devices/system/node/node*/meminfo")):
+        try:
+            content = _diagnose_read_text(path, 64 * 1024).decode("utf-8", "replace")
+        except Denied:
+            continue
+        for line in content.splitlines():
+            # Example: "Node 0 MemTotal:       131662532 kB"
+            parts = line.replace(":", " ").split()
+            if len(parts) < 4:
+                continue
+            key = parts[2]
+            try:
+                number = int(parts[3]) * 1024
+            except ValueError:
+                continue
+            values[key] = values.get(key, 0) + number
+    try:
+        page = os.sysconf("SC_PAGE_SIZE")
+        total = os.sysconf("SC_PHYS_PAGES") * page
+        available = os.sysconf("SC_AVPHYS_PAGES") * page
+    except (OSError, ValueError):
+        total = values.get("MemTotal")
+        available = None
+    selected = ("MemTotal", "MemFree", "MemUsed", "SwapTotal", "SwapFree")
+    rows = [f"{key}\t{values[key]}" for key in selected if key in values]
+    if total is not None:
+        rows.append(f"SystemTotal\t{total}")
+    if available is not None:
+        rows.append(f"SystemAvailable\t{available}")
+    facts = {
+        "memTotalBytes": total if total is not None else values.get("MemTotal"),
+        "memAvailableBytes": available,
+        "swapTotalBytes": values.get("SwapTotal"),
+        "swapFreeBytes": values.get("SwapFree"),
+    }
+    return "\n".join(rows) + ("\n" if rows else ""), facts
+
+
+def _diagnose_storage():
+    rows = []
+    mounts = []
+    for mount in DIAGNOSE_STORAGE_MOUNTS:
+        try:
+            st = os.statvfs(mount)
+        except OSError as exc:
+            rows.append(f"{mount}\tunavailable\t{exc.__class__.__name__}")
+            mounts.append({"mount": mount, "available": False, "error": exc.__class__.__name__})
+            continue
+        total = st.f_blocks * st.f_frsize
+        free = st.f_bfree * st.f_frsize
+        avail = st.f_bavail * st.f_frsize
+        used = total - free
+        pct = (used * 100.0 / total) if total else 0.0
+        rows.append(f"{mount}\ttotal={total}\tused={used}\tfree={free}\tavailable={avail}\tusedPct={pct:.1f}")
+        mounts.append({"mount": mount, "available": True, "totalBytes": total,
+                       "usedBytes": used, "freeBytes": free, "availableBytes": avail,
+                       "usedPercent": round(pct, 1)})
+    return "\n".join(rows) + ("\n" if rows else ""), {"mounts": mounts}
+
+
+def _diagnose_gpu():
+    rows = []
+    cards = []
+    drm = "/sys/class/drm"
+    try:
+        names = sorted(name for name in os.listdir(drm) if re.fullmatch(r"card\d+", name))
+    except OSError:
+        names = []
+    for name in names:
+        base = os.path.join(drm, name, "device")
+        item = {"card": name}
+        for attr in ("vendor", "device", "class", "mem_info_vram_total", "mem_info_vram_used"):
+            try:
+                value = _diagnose_read_text(os.path.join(base, attr), 256).decode("ascii", "replace").strip()
+            except Denied:
+                continue
+            if value:
+                item[attr] = value
+        cards.append(item)
+        rows.append(f"{name}\t" + "\t".join(f"{k}={v}" for k, v in item.items() if k != "card"))
+    return "\n".join(rows) + ("\n" if rows else ""), {"cards": cards}
+
+
+def _diagnose_cpu():
+    # /proc/cpuinfo is hidden by ProcSubset=pid; these syscalls are the same
+    # facts without exposing the process table.
+    try:
+        logical = os.cpu_count() or 0
+    except Exception:
+        logical = 0
+    machine = os.uname().machine
+    try:
+        import platform
+        model = platform.processor() or machine
+    except Exception:
+        model = machine
+    return (f"model\t{model}\nlogicalCpus\t{logical}\nmachine\t{machine}\n",
+            {"model": model, "logicalCpus": logical, "machine": machine})
+
+
+def _diagnose_load():
+    try:
+        one, five, fifteen = os.getloadavg()
+    except OSError as exc:
+        raise Denied("diagnose_unavailable", f"getloadavg: {exc.__class__.__name__}")
+    return (f"load1\t{one:.2f}\nload5\t{five:.2f}\nload15\t{fifteen:.2f}\n",
+            {"load1": round(one, 2), "load5": round(five, 2), "load15": round(fifteen, 2)})
+
+
 def execute_diagnose(cfg, caller_id, req):
     """Perform ONE read-only diagnostic IN-PROCESS. Returns (bytes, facts).
 
@@ -1480,6 +1635,26 @@ def execute_diagnose(cfg, caller_id, req):
         ]) + "\n"
         facts.update(type=kind, size=st.st_size, mode=stat.S_IMODE(st.st_mode),
                      uid=st.st_uid, gid=st.st_gid)
+    elif op == "memory":
+        text, facts = _diagnose_memory()
+        facts = {**facts, "op": op, "resource": resource, "actor": ent["actor"],
+                 "subject": subject_name}
+    elif op == "storage":
+        text, facts = _diagnose_storage()
+        facts = {**facts, "op": op, "resource": resource, "actor": ent["actor"],
+                 "subject": subject_name}
+    elif op == "gpu":
+        text, facts = _diagnose_gpu()
+        facts = {**facts, "op": op, "resource": resource, "actor": ent["actor"],
+                 "subject": subject_name}
+    elif op == "cpu":
+        text, facts = _diagnose_cpu()
+        facts = {**facts, "op": op, "resource": resource, "actor": ent["actor"],
+                 "subject": subject_name}
+    elif op == "load":
+        text, facts = _diagnose_load()
+        facts = {**facts, "op": op, "resource": resource, "actor": ent["actor"],
+                 "subject": subject_name}
     else:  # unreachable after schema validation
         raise Denied("schema_invalid", "unsupported diagnostic op")
     return text.encode("utf-8"), facts
@@ -1680,7 +1855,7 @@ def handle_diagnose(ent, caller_id, payload):
         "outputCapBytes": cap,
         "provenance": provenance,
     }
-    for key in ("entries", "total", "free", "available", "type", "size", "mode", "uid", "gid"):
+    for key in DIAGNOSE_FACT_KEYS:
         if key in facts:
             completed[key] = facts[key]
     try:
@@ -1710,8 +1885,7 @@ def handle_diagnose(ent, caller_id, payload):
             "truncation": "line_boundary" if truncated else "none",
             "outputCapBytes": cap,
             "contentTrust": "untrusted_source_data",
-            "facts": {key: facts[key] for key in
-                      ("entries", "total", "free", "available", "type", "size", "mode", "uid", "gid")
+            "facts": {key: facts[key] for key in DIAGNOSE_FACT_KEYS
                       if key in facts},
             "provenance": provenance,
             "framed": framed,
